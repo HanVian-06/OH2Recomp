@@ -12,24 +12,34 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <utime.h>
 
 static char g_bundle_root[512] = "/sdcard/Android/data/com.oceanhorn2.port/files";
 static pthread_mutex_t g_pak_io_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Optional crash-diagnosis memory trace: off unless <bundle_root>/.oh2_vmem_log exists. */
+/* Optional fact-driven memory trace: off unless <bundle_root>/.oh2_vmem_log exists.
+ * Emits to logcat tag OH2_VMEM AND appends to <bundle_root>/oh2_vmem_events.log
+ * (capped at 8 MiB) so the pre-crash evidence survives logcat ring-buffer rotation. */
 static int g_vmem_log_enabled = 0;
-static pthread_mutex_t g_vmem_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_vmem_file_fd = -1;
+static size_t g_vmem_file_bytes = 0;
 static uint32_t g_vmem_log_count = 0;
-#define OH2_VMEM_TRACK_MAX 16384
-#define OH2_VMEM_LOG_MAX   200000
+static pthread_mutex_t g_vmem_lock = PTHREAD_MUTEX_INITIALIZER;
+#define OH2_VMEM_TRACK_MAX 32768
+#define OH2_VMEM_LOG_MAX   300000
+#define OH2_VMEM_FILE_MAX  (8ULL * 1024 * 1024)
 typedef struct {
     uintptr_t ptr;
     size_t    len;
@@ -42,32 +52,79 @@ int oh2_vmem_log_enabled(void) {
     return __atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED);
 }
 
+/* Must be called with g_vmem_lock held. */
+static void vmem_emit_locked(const char *line) {
+    uint32_t n = ++g_vmem_log_count;
+    if (n <= OH2_VMEM_LOG_MAX) {
+        __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM", "%s #%u", line, n);
+    }
+    if (g_vmem_file_fd >= 0 && g_vmem_file_bytes < OH2_VMEM_FILE_MAX) {
+        size_t len = strlen(line);
+        char buf[320];
+        int wr = snprintf(buf, sizeof(buf), "%s #%u\n", line, n);
+        if (wr > 0) {
+            size_t wlen = (size_t)wr < sizeof(buf) ? (size_t)wr : sizeof(buf) - 1;
+            ssize_t wrote = write(g_vmem_file_fd, buf, wlen);
+            if (wrote > 0) g_vmem_file_bytes += (size_t)wrote;
+        }
+        (void)len;
+    }
+}
+
+void oh2_vmem_note(const char *fmt, ...) {
+    if (!__atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED)) return;
+    char line[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    pthread_mutex_lock(&g_vmem_lock);
+    vmem_emit_locked(line);
+    pthread_mutex_unlock(&g_vmem_lock);
+}
+
+int oh2_vmem_lookup(const void *ptr, size_t *out_len, char *out_kind, size_t out_kind_sz) {
+    if (!ptr) return 0;
+    uintptr_t p = (uintptr_t)ptr;
+    pthread_mutex_lock(&g_vmem_lock);
+    int found = 0;
+    for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
+        Oh2VmemTrack *t = &g_vmem_track[i];
+        if (t->ptr == p && t->ptr != 0) {
+            if (out_len) *out_len = t->len;
+            if (out_kind && out_kind_sz) snprintf(out_kind, out_kind_sz, "%s", t->kind);
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_vmem_lock);
+    return found;
+}
+
 void oh2_vmem_log(const char *kind, const void *ptr, size_t len) {
     if (!__atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED) || !ptr || !kind) return;
     uintptr_t p = (uintptr_t)ptr;
+    char line[300];
     pthread_mutex_lock(&g_vmem_lock);
     if (strcmp(kind, "FREE") == 0) {
+        char was[64] = "";
         for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
             Oh2VmemTrack *t = &g_vmem_track[i];
             if (t->ptr == p && t->ptr != 0) {
-                uint32_t n = ++g_vmem_log_count;
-                if (n <= OH2_VMEM_LOG_MAX) {
-                    __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM",
-                                        "FREE ptr=%p (was %s 0x%zx) #%u", ptr, t->kind, t->len, n);
-                }
+                snprintf(was, sizeof(was), " (was %s 0x%zx)", t->kind, t->len);
                 memset(t, 0, sizeof(*t));
                 break;
             }
         }
+        snprintf(line, sizeof(line), "FREE ptr=%p%s", ptr, was);
+        vmem_emit_locked(line);
         pthread_mutex_unlock(&g_vmem_lock);
+        if ((p & 0xf) != 0) oh2_vmem_note("ALIGN_BAD FREE ptr=%p mod16=%zu", ptr, (size_t)(p & 0xf));
         return;
     }
     if (strcmp(kind, "VMFREE") == 0) {
-        uint32_t n = ++g_vmem_log_count;
-        if (n <= OH2_VMEM_LOG_MAX) {
-            __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM",
-                                "VMFREE ptr=%p len=0x%zx #%u", ptr, len, n);
-        }
+        snprintf(line, sizeof(line), "VMFREE ptr=%p len=0x%zx", ptr, len);
+        vmem_emit_locked(line);
         for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
             if (g_vmem_track[i].ptr == p) memset(&g_vmem_track[i], 0, sizeof(g_vmem_track[i]));
         }
@@ -79,12 +136,12 @@ void oh2_vmem_log(const char *kind, const void *ptr, size_t len) {
     slot->ptr = p;
     slot->len = len;
     snprintf(slot->kind, sizeof(slot->kind), "%s", kind);
-    uint32_t n = ++g_vmem_log_count;
-    if (n <= OH2_VMEM_LOG_MAX) {
-        __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM",
-                            "%s ptr=%p len=0x%zx #%u", kind, ptr, len, n);
-    }
+    snprintf(line, sizeof(line), "%s ptr=%p len=0x%zx", kind, ptr, len);
+    vmem_emit_locked(line);
     pthread_mutex_unlock(&g_vmem_lock);
+    if ((strcmp(kind, "MALLOC") == 0 || strcmp(kind, "VMALLOC") == 0) && (p & 0xf) != 0) {
+        oh2_vmem_note("ALIGN_BAD %s ptr=%p len=0x%zx mod16=%zu", kind, ptr, len, (size_t)(p & 0xf));
+    }
 }
 
 typedef struct {
@@ -234,6 +291,12 @@ static TrackedPakFd *find_tracked_fd_locked(int fd) {
  * This process never creates a WebView, so promote only that confirmed PROT_NONE
  * reservation to RW once at startup. mprotect only changes VMA permissions: physical
  * pages are faulted in on demand and initialized to zero by the kernel. */
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+static uintptr_t g_res_lo = 0, g_res_hi = 0;
+
 static void oh2_release_webview_reservation(void) {
     static int done = 0;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
@@ -253,9 +316,165 @@ static void oh2_release_webview_reservation(void) {
         __android_log_print(ANDROID_LOG_INFO, "OH2_INIT",
                             "released WebView PROT_NONE reservation %p-%p rc=%d errno=%d",
                             (void *)(uintptr_t)a, (void *)(uintptr_t)b, rc, errno);
+        if (rc == 0) { g_res_lo = (uintptr_t)a; g_res_hi = (uintptr_t)b; }
         break;
     }
     fclose(f);
+
+    /* Tombstone_14 exposed a second stale PhysX pointer (0x6e0fbe6d4f,
+     * non-16-byte-aligned) hitting an unmapped hole in the 0x6e00000000-
+     * 0x6f00000000 heap band. Pre-fill >=16MiB unmapped gaps there with RW
+     * anonymous pages (demand-zero, no physical memory until touched) so a
+     * stale pointer cannot hit an unmapped hole. MAP_FIXED_NOREPLACE skips
+     * every already-mapped region, never changing existing VMA protections. */
+    const uintptr_t lo = 0x6e00000000ULL;
+    const uintptr_t hi = 0x6f00000000ULL;
+    const size_t chunk = 0x1000000ULL; /* 16 MiB */
+    unsigned filled = 0;
+    for (uintptr_t a = lo; a < hi; a += chunk) {
+        void *p = mmap((void *)a, chunk, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != MAP_FAILED) ++filled;
+    }
+    if (filled) {
+        __android_log_print(ANDROID_LOG_INFO, "OH2_INIT",
+                            "filled %u unmapped 16MiB chunks in %p-%p (demand-zero RW)",
+                            filled, (void *)lo, (void *)hi);
+    }
+}
+
+/* ---------- Automatic crash fact logger (always on, async-signal-safe) ----------
+ * Writes <bundle_root>/oh2_crash_log.txt on SIGSEGV/SIGBUS/SIGABRT/SIGFPE,
+ * then restores SIG_DFL and re-raises so Android still produces a tombstone.
+ * No trigger file, no rebuild needed to collect evidence for future crashes. */
+static char g_crash_log_path[600] = "";
+
+static void cbuf_str(char *b, size_t *off, size_t cap, const char *s) {
+    while (*s && *off + 1 < cap) b[(*off)++] = *s++;
+    b[*off] = '\0';
+}
+static void cbuf_hex(char *b, size_t *off, size_t cap, uint64_t v) {
+    static const char h[] = "0123456789abcdef";
+    char tmp[18];
+    int n = 0;
+    if (!v) tmp[n++] = '0';
+    while (v) { tmp[n++] = h[v & 15]; v >>= 4; }
+    cbuf_str(b, off, cap, "0x");
+    while (n > 0) {
+        if (*off + 1 >= cap) break;
+        b[(*off)++] = tmp[--n];
+    }
+    b[*off] = '\0';
+}
+static void cbuf_dec(char *b, size_t *off, size_t cap, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    if (!v) tmp[n++] = '0';
+    while (v) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0) {
+        if (*off + 1 >= cap) break;
+        b[(*off)++] = tmp[--n];
+    }
+    b[*off] = '\0';
+}
+
+static void oh2_crash_handler(int sig, siginfo_t *info, void *uctx) {
+    int fd = open(g_crash_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > (off_t)(512 * 1024)) {
+            ftruncate(fd, 0);
+        }
+        char buf[2048];
+        size_t off = 0;
+        uintptr_t fault = info ? (uintptr_t)info->si_addr : 0;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+
+        cbuf_str(buf, &off, sizeof(buf), "=== OH2 CRASH sec=");
+        cbuf_dec(buf, &off, sizeof(buf), (uint64_t)ts.tv_sec);
+        cbuf_str(buf, &off, sizeof(buf), " sig=");
+        cbuf_dec(buf, &off, sizeof(buf), (uint64_t)sig);
+        cbuf_str(buf, &off, sizeof(buf), " pid=");
+        cbuf_dec(buf, &off, sizeof(buf), (uint64_t)getpid());
+        cbuf_str(buf, &off, sizeof(buf), " tid=");
+        cbuf_dec(buf, &off, sizeof(buf), (uint64_t)syscall(SYS_gettid));
+        cbuf_str(buf, &off, sizeof(buf), " fault=");
+        cbuf_hex(buf, &off, sizeof(buf), (uint64_t)fault);
+        cbuf_str(buf, &off, sizeof(buf), " mod16=");
+        cbuf_dec(buf, &off, sizeof(buf), (uint64_t)(fault & 0xf));
+        cbuf_str(buf, &off, sizeof(buf), "\n");
+
+        ucontext_t *uc = (ucontext_t *)uctx;
+        if (uc) {
+            uint64_t *r = (uint64_t *)uc->uc_mcontext.regs;
+            cbuf_str(buf, &off, sizeof(buf), "pc="); cbuf_hex(buf, &off, sizeof(buf), (uint64_t)uc->uc_mcontext.pc);
+            cbuf_str(buf, &off, sizeof(buf), " lr="); cbuf_hex(buf, &off, sizeof(buf), r[30]);
+            cbuf_str(buf, &off, sizeof(buf), " sp="); cbuf_hex(buf, &off, sizeof(buf), r[31]);
+            cbuf_str(buf, &off, sizeof(buf), " x0="); cbuf_hex(buf, &off, sizeof(buf), r[0]);
+            cbuf_str(buf, &off, sizeof(buf), " x9="); cbuf_hex(buf, &off, sizeof(buf), r[9]);
+            cbuf_str(buf, &off, sizeof(buf), " x12="); cbuf_hex(buf, &off, sizeof(buf), r[12]);
+            cbuf_str(buf, &off, sizeof(buf), " x13="); cbuf_hex(buf, &off, sizeof(buf), r[13]);
+            cbuf_str(buf, &off, sizeof(buf), " x19="); cbuf_hex(buf, &off, sizeof(buf), r[19]);
+            cbuf_str(buf, &off, sizeof(buf), " x20="); cbuf_hex(buf, &off, sizeof(buf), r[20]);
+            cbuf_str(buf, &off, sizeof(buf), "\n");
+        }
+        cbuf_str(buf, &off, sizeof(buf), "reservation=");
+        cbuf_hex(buf, &off, sizeof(buf), (uint64_t)g_res_lo);
+        cbuf_str(buf, &off, sizeof(buf), "-");
+        cbuf_hex(buf, &off, sizeof(buf), (uint64_t)g_res_hi);
+        cbuf_str(buf, &off, sizeof(buf), " hit=");
+        cbuf_dec(buf, &off, sizeof(buf), (fault >= g_res_lo && fault <= g_res_hi) ? 1 : 0);
+        cbuf_str(buf, &off, sizeof(buf), "\n");
+
+        /* Lock-free scan of the allocation ring: which tracked block owns/nearest fault? */
+        unsigned shown = 0;
+        for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX && shown < 4; ++i) {
+            Oh2VmemTrack *t = &g_vmem_track[i];
+            uintptr_t p = __atomic_load_n(&t->ptr, __ATOMIC_RELAXED);
+            size_t len = __atomic_load_n(&t->len, __ATOMIC_RELAXED);
+            if (!p || !len) continue;
+            if (fault >= p && fault < p + len) {
+                cbuf_str(buf, &off, sizeof(buf), "track_contains ptr=");
+                cbuf_hex(buf, &off, sizeof(buf), (uint64_t)p);
+                cbuf_str(buf, &off, sizeof(buf), " len=");
+                cbuf_hex(buf, &off, sizeof(buf), (uint64_t)len);
+                cbuf_str(buf, &off, sizeof(buf), " kind=");
+                cbuf_str(buf, &off, sizeof(buf), t->kind);
+                cbuf_str(buf, &off, sizeof(buf), "\n");
+                ++shown;
+            }
+        }
+        if (off > 0) {
+            ssize_t w = write(fd, buf, off);
+            (void)w;
+        }
+        close(fd);
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, NULL);
+    syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), sig);
+    /* Return to let SIG_DFL deliver the pending fatal signal so Android's
+     * debuggerd still writes a normal tombstone. */
+}
+
+static void oh2_install_crash_logger(void) {
+    static int done = 0;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
+    snprintf(g_crash_log_path, sizeof(g_crash_log_path), "%s/oh2_crash_log.txt", g_bundle_root);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = oh2_crash_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+    __android_log_print(ANDROID_LOG_INFO, "OH2_INIT", "crash logger installed (%s)", g_crash_log_path);
 }
 
 void oh2_libc_wrapper_set_bundle_root(const char *root) {
@@ -267,14 +486,22 @@ void oh2_libc_wrapper_set_bundle_root(const char *root) {
         }
     }
     oh2_release_webview_reservation();
+    oh2_install_crash_logger();
 
     char trigger[600];
     snprintf(trigger, sizeof(trigger), "%s/.oh2_vmem_log", g_bundle_root);
     FILE *fp = fopen(trigger, "rb");
     if (fp) {
         fclose(fp);
+        char events_path[600];
+        snprintf(events_path, sizeof(events_path), "%s/oh2_vmem_events.log", g_bundle_root);
+        g_vmem_file_fd = open(events_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (g_vmem_file_fd < 0) {
+            __android_log_print(ANDROID_LOG_WARN, "OH2_VMEM", "file open failed errno=%d", errno);
+        }
         __atomic_store_n(&g_vmem_log_enabled, 1, __ATOMIC_RELAXED);
-        __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM", "enabled (trigger=%s)", trigger);
+        __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM",
+                            "enabled (trigger=%s, file=%s fd=%d)", trigger, events_path, g_vmem_file_fd);
     }
 }
 
@@ -686,13 +913,13 @@ void *oh2_darwin_malloc(size_t size) {
     if (size >= 0x4000ULL) {
         size_t align = (size >= 0x10000ULL && (size & 0x3fffULL) == 0) ? 0x10000ULL : 0x4000ULL;
         if (posix_memalign(&p, align, size) == 0 && p != NULL) {
-            if (req_size >= 0x1000ULL) oh2_vmem_log("MALLOC", p, req_size);
+            if (req_size >= 0x100ULL) oh2_vmem_log("MALLOC", p, req_size);
             return p;
         }
         p = NULL;
     }
     p = malloc(size ? size : 1);
-    if (p && req_size >= 0x1000ULL) oh2_vmem_log("MALLOC", p, req_size);
+    if (p && req_size >= 0x100ULL) oh2_vmem_log("MALLOC", p, req_size);
     return p;
 }
 

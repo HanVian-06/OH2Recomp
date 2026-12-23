@@ -893,7 +893,23 @@ static void darwin_memset_pattern16(void *b, const void *pattern16, size_t len) 
 
 static size_t darwin_malloc_size(const void *ptr) {
     if (!ptr) return 0;
-    return malloc_usable_size(const_cast<void *>(ptr));
+    size_t usable = malloc_usable_size(const_cast<void *>(ptr));
+    if (oh2_vmem_log_enabled()) {
+        size_t orig = 0;
+        char kind[12] = "";
+        if (oh2_vmem_lookup(ptr, &orig, kind, sizeof(kind))) {
+            if (usable < orig || usable > orig + 0x2000ULL) {
+                oh2_vmem_note("SIZE_MISMATCH ptr=%p usable=0x%zx orig=0x%zx(%s)",
+                              ptr, usable, orig, kind);
+            }
+        } else if (usable >= 0x100ULL) {
+            static uint32_t s_unknown = 0;
+            if (++s_unknown <= 2000) {
+                oh2_vmem_note("SIZE_UNKNOWN ptr=%p usable=0x%zx", ptr, usable);
+            }
+        }
+    }
+    return usable;
 }
 
 static double darwin_exp10(double x) {

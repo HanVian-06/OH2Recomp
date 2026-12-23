@@ -171,6 +171,8 @@ void *oh2_darwin_mmap(void *addr, size_t len, int prot, int darwin_flags, int fd
 /* Fact-driven memory visibility trace (enabled only when <bundle_root>/.oh2_vmem_log exists). */
 int  oh2_vmem_log_enabled(void);
 void oh2_vmem_log(const char *kind, const void *ptr, size_t len);
+void oh2_vmem_note(const char *fmt, ...);
+int  oh2_vmem_lookup(const void *ptr, size_t *out_len, char *out_kind, size_t out_kind_sz);
 
 /* stat_wrapper.c */
 int             oh2_darwin_stat(const char *path, DarwinStat64 *d_st);
