@@ -131,6 +131,7 @@
     M(UIResponder, NSObject) \
     M(UIScreen, NSObject) \
     M(UISelectionFeedbackGenerator, NSObject) \
+    M(UIStoryboard, NSObject) \
     M(UITextPosition, NSObject) \
     M(UITextRange, NSObject) \
     M(UIView, UIResponder) \
@@ -140,6 +141,7 @@
     M(UNMutableNotificationContent, NSObject) \
     M(UNNotificationRequest, NSObject) \
     M(UNNotificationSound, NSObject) \
+    M(UNTimeIntervalNotificationTrigger, NSObject) \
     M(UNUserNotificationCenter, NSObject)
 
 #define OH2_FOR_EACH_GROUP_B_CFSTRING(M) \

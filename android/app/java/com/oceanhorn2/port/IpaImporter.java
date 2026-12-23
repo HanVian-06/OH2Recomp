@@ -1,5 +1,7 @@
 package com.oceanhorn2.port;
 
+import static com.oceanhorn2.port.UiStrings.t;
+
 import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
@@ -91,14 +93,14 @@ public final class IpaImporter {
         long startNs = System.nanoTime();
         try {
             if (!destDir.exists() && !destDir.mkdirs()) {
-                cb.onError("Cannot create app data directory: " + destDir.getAbsolutePath());
+                cb.onError(t("Cannot create app data directory: ") + destDir.getAbsolutePath());
                 return;
             }
             String canonicalDest = destDir.getCanonicalPath() + File.separator;
             ContentResolver cr = ctx.getContentResolver();
             long ipaTotalBytes = queryUriSize(cr, ipaUri);
 
-            cb.onStep(1, 3, 0, 100, "Extracting Oceanhorn 2 .IPA", "Opening archive stream...");
+            cb.onStep(1, 3, 0, 100, t("Extracting Oceanhorn 2 .IPA"), t("Opening archive stream..."));
 
             boolean foundOh2 = false;
             boolean foundPak = false;
@@ -110,14 +112,14 @@ public final class IpaImporter {
 
             try (InputStream rawIn = cr.openInputStream(ipaUri)) {
                 if (rawIn == null) {
-                    cb.onError("Could not open selected .IPA file.");
+                    cb.onError(t("Could not open selected .IPA file."));
                     return;
                 }
                 try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(rawIn, 256 * 1024))) {
                     ZipEntry entry;
                     while ((entry = zis.getNextEntry()) != null) {
                         if (cancelled != null && cancelled.get()) {
-                            cb.onError("Import cancelled.");
+                            cb.onError(t("Import cancelled."));
                             return;
                         }
                         String rel = stripPayloadAppPrefix(entry.getName());
@@ -145,7 +147,7 @@ public final class IpaImporter {
                             int n;
                             while ((n = zis.read(buffer)) > 0) {
                                 if (cancelled != null && cancelled.get()) {
-                                    cb.onError("Import cancelled.");
+                                    cb.onError(t("Import cancelled."));
                                     return;
                                 }
                                 bos.write(buffer, 0, n);
@@ -155,9 +157,9 @@ public final class IpaImporter {
                                     int pct = ipaTotalBytes > 0
                                             ? (int) Math.min(99, (extractedBytes * 100L) / Math.max(1L, ipaTotalBytes))
                                             : 50;
-                                    String detail = String.format(Locale.US, "%s  •  %.1f MB extracted",
+                                    String detail = String.format(Locale.US, t("%s  •  %.1f MB extracted"),
                                             shortName, extractedBytes / (1024.0 * 1024.0));
-                                    cb.onStep(1, 3, pct, 100, "Extracting Oceanhorn 2 .IPA", detail);
+                                    cb.onStep(1, 3, pct, 100, t("Extracting Oceanhorn 2 .IPA"), detail);
                                 }
                             }
                         }
@@ -170,28 +172,28 @@ public final class IpaImporter {
             }
 
             if (!foundOh2) {
-                cb.onError("Missing Payload/OH2.app/OH2 binary in this .IPA.\nMake sure you selected an Oceanhorn 2 iOS .IPA.");
+                cb.onError(t("Missing Payload/OH2.app/OH2 binary in this .IPA.\nMake sure you selected an Oceanhorn 2 iOS .IPA."));
                 return;
             }
             if (!foundPak) {
-                cb.onError("Missing oh2-ios.pak game archive in this .IPA.");
+                cb.onError(t("Missing oh2-ios.pak game archive in this .IPA."));
                 return;
             }
 
             // Step 2: Verify decrypted Mach-O
-            cb.onStep(2, 3, 50, 100, "Verifying ARM64 Mach-O Binary", "Checking Mach-O header & FairPlay cryptid...");
+            cb.onStep(2, 3, 50, 100, t("Verifying ARM64 Mach-O Binary"), t("Checking Mach-O header & FairPlay cryptid..."));
             File oh2File = new File(destDir, REL_OH2_BIN);
             int machoStatus = NativeBridge.nativeVerifyMachO(oh2File.getAbsolutePath());
             if (machoStatus == 1) {
                 oh2File.delete();
-                cb.onError("FairPlay-encrypted .IPA detected (cryptid != 0).\nPlease provide a decrypted Oceanhorn 2 .IPA.");
+                cb.onError(t("FairPlay-encrypted .IPA detected (cryptid != 0).\nPlease provide a decrypted Oceanhorn 2 .IPA."));
                 return;
             } else if (machoStatus != 0) {
                 oh2File.delete();
-                cb.onError("Invalid ARM64 Mach-O binary in .IPA (status=" + machoStatus + ").");
+                cb.onError(t("Invalid ARM64 Mach-O binary in .IPA (status=") + machoStatus + ").");
                 return;
             }
-            cb.onStep(2, 3, 100, 100, "Verifying ARM64 Mach-O Binary", "Decrypted ARM64 Mach-O verified (cryptid = 0)");
+            cb.onStep(2, 3, 100, 100, t("Verifying ARM64 Mach-O Binary"), t("Decrypted ARM64 Mach-O verified (cryptid = 0)"));
 
             // Step 3: Compile all 4,544 AIR 2.0 shaders -> Vulkan 1.1 SPIR-V 1.3
             final int finalExtractedFiles = extractedFiles;
@@ -206,7 +208,7 @@ public final class IpaImporter {
                 public void onComplete(String shaderSummary) {
                     double secs = (System.nanoTime() - startNs) / 1e9;
                     cb.onComplete(String.format(Locale.US,
-                            "Imported %d files (%.1f MB) & %s in %.1fs",
+                            t("Imported %d files (%.1f MB) & %s in %.1fs"),
                             finalExtractedFiles, finalExtractedBytes / (1024.0 * 1024.0), shaderSummary, secs));
                 }
 
@@ -216,7 +218,7 @@ public final class IpaImporter {
                 }
             });
         } catch (Throwable ex) {
-            cb.onError("Import failed: " + ex.getMessage());
+            cb.onError(t("Import failed: ") + ex.getMessage());
         }
     }
 
@@ -224,11 +226,11 @@ public final class IpaImporter {
         File pakFile = new File(destDir, REL_PAK);
         File cacheFile = new File(destDir, REL_SPIRV);
         if (!pakFile.isFile()) {
-            cb.onError("Cannot compile shaders: oh2-ios.pak not found.");
+            cb.onError(t("Cannot compile shaders: oh2-ios.pak not found."));
             return;
         }
         long t0 = System.nanoTime();
-        cb.onStep(stepIndex, totalSteps, 0, 100, "Compiling Vulkan Shaders", "Reading PAK shader archives...");
+        cb.onStep(stepIndex, totalSteps, 0, 100, t("Compiling Vulkan Shaders"), t("Reading PAK shader archives..."));
         String err = NativeBridge.nativeCompileShadersFromPak(
                 pakFile.getAbsolutePath(),
                 cacheFile.getAbsolutePath(),
@@ -237,14 +239,14 @@ public final class IpaImporter {
                     String detail = (total > 100)
                             ? String.format(Locale.US, "%s  (%d / %d)", stage, done, total)
                             : stage;
-                    cb.onStep(stepIndex, totalSteps, done, safeMax, "Compiling Vulkan Shaders", detail);
+                    cb.onStep(stepIndex, totalSteps, done, safeMax, t("Compiling Vulkan Shaders"), detail);
                 });
         if (err != null) {
-            cb.onError("Shader compilation failed: " + err);
+            cb.onError(t("Shader compilation failed: ") + err);
             return;
         }
         int count = NativeBridge.nativeVerifySpirvCache(cacheFile.getAbsolutePath());
         double secs = (System.nanoTime() - t0) / 1e9;
-        cb.onComplete(String.format(Locale.US, "compiled %d SPIR-V shaders in %.1fs", count, secs));
+        cb.onComplete(String.format(Locale.US, t("compiled %d SPIR-V shaders in %.1fs"), count, secs));
     }
 }

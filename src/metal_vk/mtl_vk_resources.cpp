@@ -14,7 +14,10 @@ VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt, bool *out_is_astc, bool *out_i
 
     switch (mtl_fmt) {
         case 0:   vk = VK_FORMAT_UNDEFINED; break;
-        case 1:   vk = VK_FORMAT_A8_UNORM_KHR; break; /* A8Unorm? fallback R8 below if needed */
+        /* MTLPixelFormatA8Unorm -> core R8_UNORM with (0,0,0,R) alpha swizzle on the image view.
+           VK_FORMAT_A8_UNORM_KHR is a non-core extension format rejected by ARM Mali (Dimensity),
+           which broke UE4 font-atlas / mask textures on Mali while working on Adreno. */
+        case 1:   vk = VK_FORMAT_R8_UNORM; break;
         case 10:  vk = VK_FORMAT_R8_UNORM; break;
         case 11:  vk = VK_FORMAT_R8_SRGB; break;
         case 12:  vk = VK_FORMAT_R8_SNORM; break;
@@ -290,6 +293,10 @@ static void *mtl_device_newBufferWithLength(void *self, const char *sel, uint64_
     VmaAllocationCreateInfo vai{};
     vai.usage = VMA_MEMORY_USAGE_AUTO;
     vai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    /* iOS Metal gives CPU/GPU coherent unified memory. On ARM Mali, VMA otherwise picks
+       HOST_VISIBLE but NON-COHERENT heap, so direct CPU writes to mapped vertex/index/
+       uniform buffers never reach the GPU (garbled glyphs, misplaced triangles). */
+    vai.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
     VkBuffer buf = VK_NULL_HANDLE;
     VmaAllocation valloc = VK_NULL_HANDLE;
@@ -298,6 +305,12 @@ static void *mtl_device_newBufferWithLength(void *self, const char *sel, uint64_
         MTLVK_LOGE("vmaCreateBuffer failed (len=%llu)", (unsigned long long)alloc_sz);
         return nullptr;
     }
+    VkMemoryPropertyFlags buf_mem_props{};
+    vmaGetAllocationMemoryProperties(st.vk_ctx.allocator(), valloc, &buf_mem_props);
+    OH2_DIAG_BUFMEM("len=%llu host_visible=%d host_coherent=%d",
+                    (unsigned long long)alloc_sz,
+                    (buf_mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? 1 : 0,
+                    (buf_mem_props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? 1 : 0);
 
     auto *impl = new MtlBufferImpl();
     impl->buffer = buf;
@@ -307,7 +320,7 @@ static void *mtl_device_newBufferWithLength(void *self, const char *sel, uint64_
     impl->unique_id = next_mtl_resource_uid();
     impl->options = options;
     impl->mapped = vinfo.pMappedData;
-    impl->host_coherent = true;
+    impl->host_coherent = (buf_mem_props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     st.live_buffers.fetch_add(1, std::memory_order_relaxed);
     st.live_buffer_bytes.fetch_add(static_cast<int64_t>(alloc_sz), std::memory_order_relaxed);
     return alloc_mtl_wrap_managed("MTLBuffer", impl, &mtl_buffer_dealloc, false);
@@ -592,6 +605,15 @@ static void *mtl_device_newTexture(void *self, const char *sel, void *desc_obj) 
         MTLVK_LOGE("vmaCreateImage failed (fmt=%d %ux%u)", static_cast<int>(vk_fmt), ici.extent.width, ici.extent.height);
         return nullptr;
     }
+    OH2_DIAG_TEX("mtl=%llu vk=%d %ux%u mips=%u usage=0x%x",
+                 (unsigned long long)d->pixel_format, static_cast<int>(vk_fmt),
+                 ici.extent.width, ici.extent.height, ici.mipLevels,
+                 static_cast<unsigned>(ici.usage));
+    if (d->pixel_format == 1) {
+        OH2_DIAG_A8("tex mtl=1 vk=%d %ux%u mips=%u usage=0x%x",
+                    static_cast<int>(vk_fmt), ici.extent.width, ici.extent.height,
+                    ici.mipLevels, static_cast<unsigned>(ici.usage));
+    }
 
     VkImageAspectFlags aspect = 0;
     if (is_depth) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -802,6 +824,14 @@ static void mtl_tex_replaceRegionSlice(void *self, const char *sel, MTLRegion *r
     uint64_t img_bytes = (d > 1 && bytesPerImage > 0) ? bytesPerImage : (row_bytes * by);
     uint64_t packed_total = packed_row * by * d;
     if (packed_total == 0) return;
+    if (tex->mtl_pixel_format == 1) {
+        OH2_DIAG_A8("replaceRegion tex=%ux%u lvl=%llu origin=(%llu,%llu) size=(%llu,%llu) bpr=%llu packed=%llu total=%llu",
+                    tex->width, tex->height, (unsigned long long)level,
+                    (unsigned long long)region->origin.x, (unsigned long long)region->origin.y,
+                    (unsigned long long)region->size.width, (unsigned long long)region->size.height,
+                    (unsigned long long)row_bytes, (unsigned long long)packed_row,
+                    (unsigned long long)packed_total);
+    }
 
     /* Async deferred upload onto the next VkCommandBuffer — zero vkWaitForFences GPU pipeline stalls */
     if (packed_total <= 16ULL * 1024ULL * 1024ULL) {
@@ -1136,8 +1166,15 @@ static void *mtl_device_newSampler(void *self, const char *sel, void *desc_obj) 
     sci.addressModeV = map_addr(d->t_addr);
     sci.addressModeW = map_addr(d->r_addr);
     sci.borderColor = map_border_color(d->s_addr, d->t_addr, d->r_addr, d->border_color);
-    sci.maxLod = (d->mip_filter == 0) ? 0.0f : std::max(d->lod_max, 0.25f);
+    /* Metal MTLSamplerDescriptor.maxLod defaults to FLT_MAX (unbounded); Vulkan expects a
+       finite maxLod and ARM Mali can misbehave with FLT_MAX when computing implicit LOD. */
+    sci.maxLod = (d->mip_filter == 0) ? 0.0f : std::min(std::max(d->lod_max, 0.25f), 16.0f);
     sci.minLod = d->lod_min;
+    OH2_DIAG_SAMPLER("min=%d mag=%d mip=%d addr=(%d,%d,%d) lod=[%.2f,%.2f] aniso=%u",
+                     static_cast<int>(sci.minFilter), static_cast<int>(sci.magFilter),
+                     static_cast<int>(sci.mipmapMode), static_cast<int>(sci.addressModeU),
+                     static_cast<int>(sci.addressModeV), static_cast<int>(sci.addressModeW),
+                     sci.minLod, sci.maxLod, static_cast<unsigned>(sci.maxAnisotropy));
     if (d->max_anisotropy > 1 && st.vk_ctx.caps().supported_features.samplerAnisotropy) {
         sci.anisotropyEnable = VK_TRUE;
         sci.maxAnisotropy = std::min<float>((float)d->max_anisotropy, st.vk_ctx.caps().max_sampler_anisotropy);
@@ -1817,6 +1854,14 @@ void mtl_sync_all_dirty_buffer_textures_cmd(MtlCommandBufferImpl *cb) {
         post_b.push_back(pb);
     }
 
+    /* Ensure host writes to inline / host-visible staging buffers are visible before
+       vkCmdCopyBufferToImage; Mali requires this explicit HOST -> TRANSFER dependency. */
+    VkMemoryBarrier tex_host_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    tex_host_mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    tex_host_mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &tex_host_mb, 0, nullptr, 0, nullptr);
+
     if (!pre_b.empty()) {
         vkCmdPipelineBarrier(cb->cmd,
                              pre_src_stages ? pre_src_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -1986,6 +2031,12 @@ bool mtl_record_preamble_btex_copies(MtlCommandBufferImpl *cb) {
         pb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         post_b.push_back(pb);
     }
+
+    VkMemoryBarrier pre_host_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    pre_host_mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    pre_host_mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(slot.preamble_cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &pre_host_mb, 0, nullptr, 0, nullptr);
 
     if (!pre_b.empty()) {
         vkCmdPipelineBarrier(slot.preamble_cmd,

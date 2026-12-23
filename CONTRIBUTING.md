@@ -23,3 +23,14 @@ Thank you for your interest in contributing to **OH2Recomp**!
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts/gate_m4.ps1 -Workers 8
    ```
+
+## Diagnostic Tracing
+
+- Diagnostic tracing lives in `src/metal_vk/mtl_vk_diag.h` / `.cpp` and is controlled by `OH2_ENABLE_DIAG`: ON by default for Debug / RelWithDebInfo, OFF by default for Release (compiled out completely).
+- Do not add diagnostic format strings or file dumps to production code paths; use `OH2_DIAG_*` macros so Release builds stay free of tracing overhead.
+- When submitting a fix found via diagnostics, mention the device, IPA build, and the decisive `OH2_DIAG` line in the PR description.
+
+## Chinese UI Localization
+
+- All launcher UI strings must go through `UiStrings.t(...)` so the optional `-Zh` build can localize them.
+- Add or update translations in `scripts/m5/l10n_zh.json` (key = exact English string). `scripts/m5/gen_l10n.py` generates `L10nTable.java` at build time; default builds contain no translation strings.

@@ -965,18 +965,58 @@ VkRenderPass get_or_create_render_pass(const VkFormat *color_fmts, uint32_t colo
     sub.pColorAttachments = color_refs.empty() ? nullptr : color_refs.data();
     sub.pDepthStencilAttachment = has_depth ? &depth_ref : nullptr;
 
+    /* Tile-based GPUs (ARM Mali / Dimensity) require explicit external dependencies around
+       LOAD_OP_LOAD passes: when an attachment is already COLOR_ATTACHMENT_OPTIMAL, our
+       transition_image_layout() is a no-op, and an empty pDependencies gives no memory
+       guarantee between the previous pass's tile writes and this pass's tile load. Adreno's
+       immediate-mode architecture tolerates this; Mali reads stale tile data, corrupting
+       translucent canvas glyphs, blending and post-processing. */
+    VkSubpassDependency deps[2]{};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    deps[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_TRANSFER_WRITE_BIT |
+                            VK_ACCESS_MEMORY_WRITE_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_MEMORY_READ_BIT;
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_SHADER_READ_BIT |
+                            VK_ACCESS_MEMORY_READ_BIT;
+
     VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpci.attachmentCount = static_cast<uint32_t>(atts.size());
     rpci.pAttachments = atts.data();
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
+    rpci.dependencyCount = 2;
+    rpci.pDependencies = deps;
+
+    OH2_DIAG_RP("colors=%u fmt0=%d load0=%llu depth=%d dload=%llu ext_deps=%u",
+                color_count, color_count ? static_cast<int>(color_fmts[0]) : -1,
+                color_count ? (unsigned long long)color_loads[0] : 0ULL,
+                has_depth ? static_cast<int>(depth_fmt) : -1,
+                (unsigned long long)depth_load, rpci.dependencyCount);
 
     VkRenderPass rp = VK_NULL_HANDLE;
     if (vkCreateRenderPass(st.vk_ctx.device(), &rpci, nullptr, &rp) != VK_SUCCESS) {
         MTLVK_LOGE("vkCreateRenderPass failed");
         return VK_NULL_HANDLE;
     }
-
     std::lock_guard<std::mutex> lk(st.mutex);
     st.render_pass_cache[key] = rp;
     return rp;

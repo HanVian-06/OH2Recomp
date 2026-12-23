@@ -587,8 +587,9 @@ static void snapshot_color0_for_fb_fetch(MtlRenderEncoderImpl *re) {
         re->fallback_framebuffer = VK_NULL_HANDLE;
     }
 
+    const VkImageLayout c0_restore_layout = c0_tex->get_subres_layout(lvl, slc);
     transition_image_layout(cmd, c0_tex->image, VK_IMAGE_ASPECT_COLOR_BIT, lvl, 1, slc, 1,
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                            c0_restore_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     transition_image_layout(cmd, fb_ent->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1,
                             fb_ent->initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -606,16 +607,20 @@ static void snapshot_color0_for_fb_fetch(MtlRenderEncoderImpl *re) {
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     fb_ent->initialized = true;
     transition_image_layout(cmd, c0_tex->image, VK_IMAGE_ASPECT_COLOR_BIT, lvl, 1, slc, 1,
-                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    c0_tex->set_subres_layout(lvl, slc, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c0_restore_layout);
+    c0_tex->set_subres_layout(lvl, slc, c0_restore_layout);
 
     VkMemoryBarrier att_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    att_mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    att_mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
     att_mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 1, &att_mb, 0, nullptr, 0, nullptr);
 
     uint64_t saved_color_loads[kMaxColorAttachments]{};
@@ -684,6 +689,12 @@ static void record_buffer_backed_texture_copy(VkCommandBuffer cmd, MtlTextureImp
         copy_w = std::min<uint32_t>(tex->width, static_cast<uint32_t>((avail / bsz) * bw));
     }
     if (copy_w == 0 || copy_h == 0) return;
+
+    VkMemoryBarrier btex_host_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    btex_host_mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    btex_host_mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &btex_host_mb, 0, nullptr, 0, nullptr);
 
     VkImageLayout old_l = tex->mip_layouts.empty() ? VK_IMAGE_LAYOUT_UNDEFINED : tex->mip_layouts[0];
     transition_image_layout(cmd, tex->image, tex->aspect_mask, 0, 1, 0, 1,
@@ -809,6 +820,13 @@ static void flush_render_state(MtlRenderEncoderImpl *re, uint64_t primitive_type
         vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, re->stencil_ref);
         re->stencil_ref_dirty = false;
     }
+
+    OH2_DIAG_BIND("fb=%d cf0=%d blend0=%d vp=(%.1f,%.1f,%.1f,%.1f) tex0=%d",
+                  re->fb_fetch_snap_valid ? 1 : 0,
+                  re->color_count > 0 ? static_cast<int>(re->color_formats[0]) : -1,
+                  pso->desc.color[0].blending_enabled ? 1 : 0,
+                  re->viewport.originX, re->viewport.originY, re->viewport.width, re->viewport.height,
+                  re->ps.tex_bound[0] ? 1 : 0);
 
     /* Bind only dirty vertex streams referenced by MTLVertexDescriptor */
     uint32_t vb_mask = pso->vertex_buffer_mask & re->vs.vb_dirty_mask;
@@ -1353,7 +1371,7 @@ static void mtl_re_endEncoding(void *s, const char *sel) {
 
                 transition_image_layout(re->cmd_buf->cmd, tex->image, VK_IMAGE_ASPECT_COLOR_BIT,
                                         lvl, 1, slc, 1,
-                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        tex->get_subres_layout(lvl, slc),
                                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                 transition_image_layout(re->cmd_buf->cmd, rtex->image, VK_IMAGE_ASPECT_COLOR_BIT,
                                         rlvl, 1, rslc, 1,
@@ -1398,7 +1416,7 @@ static void mtl_re_endEncoding(void *s, const char *sel) {
         if (tex->is_swapchain) continue;
         transition_image_layout(re->cmd_buf->cmd, tex->image, VK_IMAGE_ASPECT_COLOR_BIT,
                                 lvl, 1, slc, 1,
-                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                tex->get_subres_layout(lvl, slc),
                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         tex->set_subres_layout(lvl, slc, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
@@ -1420,7 +1438,7 @@ static void mtl_re_endEncoding(void *s, const char *sel) {
                     if (sw == dw && sh == dh) {
                         transition_image_layout(re->cmd_buf->cmd, dtex->image, dtex->aspect_mask,
                                                 dlvl, 1, dslc, 1,
-                                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                                dtex->get_subres_layout(dlvl, dslc),
                                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                         transition_image_layout(re->cmd_buf->cmd, rdtex->image, rdtex->aspect_mask,
                                                 rlvl, 1, rslc, 1,
@@ -1451,7 +1469,7 @@ static void mtl_re_endEncoding(void *s, const char *sel) {
             if (dtex) {
                 transition_image_layout(re->cmd_buf->cmd, dtex->image, dtex->aspect_mask,
                                         dlvl, 1, dslc, 1,
-                                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                        dtex->get_subres_layout(dlvl, dslc),
                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 dtex->set_subres_layout(dlvl, dslc, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             }
