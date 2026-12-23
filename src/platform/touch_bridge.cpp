@@ -175,6 +175,8 @@ void oh2_platform_touch_register(void) {
 
 int32_t oh2_platform_handle_input_event(AInputEvent *event) {
     if (!event) return 0;
+    /* Gamepad / joystick events never enter the UITouch path */
+    if (oh2_platform_gamepad_handle_input_event(event)) return 1;
     int32_t ev_type = AInputEvent_getType(event);
     if (ev_type == AINPUT_EVENT_TYPE_KEY) {
         int32_t key_code = AKeyEvent_getKeyCode(event);
