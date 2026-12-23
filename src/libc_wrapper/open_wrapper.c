@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -164,6 +165,38 @@ static TrackedPakFd *find_tracked_fd_locked(int fd) {
     return NULL;
 }
 
+/* Android reserves a 1GB PROT_NONE "[anon:libwebview reservation]" window at a random
+ * virtual address. The ported iOS game dereferences a stale PhysX pointer in one fixed
+ * scene: on iOS that address lands in ordinary writable heap, but on vivo Pad 2
+ * (Dimensity 9000 / Mali-G710) it lands inside this PROT_NONE window, causing a
+ * deterministic SIGSEGV in PhysX array zeroing (PC 0x1004a2034 / LR 0x1004a209c).
+ * This process never creates a WebView, so promote only that confirmed PROT_NONE
+ * reservation to RW once at startup. mprotect only changes VMA permissions; physical
+ * pages are faulted in on demand and zero-initialized by the kernel. */
+static void oh2_release_webview_reservation(void) {
+    static int done = 0;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
+
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (!strstr(line, "[anon:libwebview reservation]")) continue;
+        unsigned long long a = 0, b = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%llx-%llx %7s", &a, &b, perms) != 3) continue;
+        if (strcmp(perms, "---p") != 0) continue;
+        if (b <= a || (b - a) < 0x10000000ULL) continue; /* >= 256 MiB only */
+        errno = 0;
+        int rc = mprotect((void *)(uintptr_t)a, (size_t)(b - a), PROT_READ | PROT_WRITE);
+        __android_log_print(ANDROID_LOG_INFO, "OH2_INIT",
+                            "released WebView PROT_NONE reservation %p-%p rc=%d errno=%d",
+                            (void *)(uintptr_t)a, (void *)(uintptr_t)b, rc, errno);
+        break;
+    }
+    fclose(f);
+}
+
 void oh2_libc_wrapper_set_bundle_root(const char *root) {
     if (root && root[0]) {
         snprintf(g_bundle_root, sizeof(g_bundle_root), "%s", root);
@@ -172,6 +205,7 @@ void oh2_libc_wrapper_set_bundle_root(const char *root) {
             g_bundle_root[--len] = '\0';
         }
     }
+    oh2_release_webview_reservation();
 }
 
 const char *oh2_libc_wrapper_get_bundle_root(void) {
