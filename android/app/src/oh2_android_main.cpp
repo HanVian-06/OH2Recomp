@@ -470,13 +470,18 @@ void android_main(struct android_app *app) {
     app->userData = &g_app_state;
     app->onAppCmd = handle_cmd;
     app->onInputEvent = handle_input;
+    if (app && app->activity) {
+        oh2_platform_gamepad_set_activity(app->activity);
+    }
 
     int events = 0;
     struct android_poll_source *source = nullptr;
     while (!app->destroyRequested) {
-        while (ALooper_pollOnce(-1, nullptr, &events, (void **)&source) >= 0) {
+        while (ALooper_pollOnce(250, nullptr, &events, (void **)&source) >= 0) {
             if (source) source->process(app, source);
             if (app->destroyRequested) break;
         }
+        if (app->destroyRequested) break;
+        oh2_platform_gamepad_poll();
     }
 }

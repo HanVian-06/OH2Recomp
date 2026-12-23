@@ -1082,6 +1082,7 @@ void oh2_platform_choreographer_shutdown(void);
 
 int oh2_platform_init(void) {
     oh2_platform_touch_register();
+    oh2_platform_gamepad_register();
     oh2_platform_audio_register();
     oh2_platform_audio_ensure_active();
     return 0;
@@ -1089,6 +1090,7 @@ int oh2_platform_init(void) {
 
 void oh2_platform_shutdown(void) {
     oh2_platform_choreographer_shutdown();
+    oh2_platform_gamepad_shutdown();
     oh2_platform_audio_shutdown();
 }
 

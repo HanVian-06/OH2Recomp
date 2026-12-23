@@ -271,14 +271,6 @@ extern "C" void oh2_m2_register_framework_stubs(void) {
         }
         return route_obj;
     };
-    static auto stub_gc_discover = +[](void *, const char *, void *handler) {
-        if (handler) {
-            struct Blk0 { void *isa; int32_t f, r; void (*inv)(void *); };
-            auto *b = (Blk0 *)handler;
-            if (b->inv) b->inv(handler);
-        }
-    };
-
     oh2_objc_register_instance_method("AVAudioSession", "isOtherAudioPlaying",            (void *)&stub_ret_no);
     oh2_objc_register_instance_method("AVAudioSession", "setCategory:withOptions:error:", (void *)&stub_ret_yes);
     oh2_objc_register_instance_method("AVAudioSession", "setCategory:mode:options:error:", (void *)stub_set_cat_mode);
@@ -312,14 +304,8 @@ extern "C" void oh2_m2_register_framework_stubs(void) {
     oh2_objc_register_instance_method("AVPlayer",    "setMuted:",                        (void *)&stub_ret_nil);
     oh2_objc_register_instance_method("AVPlayer",    "setVolume:",                       (void *)&stub_ret_nil);
 
-    /* GameController */
-    oh2_objc_register_class_method("GCController",   "controllers",                      (void *)stub_ret_empty_arr);
-    oh2_objc_register_class_method("GCController",   "startWirelessControllerDiscoveryWithCompletionHandler:", (void *)stub_gc_discover);
-    oh2_objc_register_instance_method("GCController", "extendedGamepad",                 (void *)&stub_ret_nil);
-    oh2_objc_register_instance_method("GCController", "vendorName",                      (void *)&stub_ret_nil);
-    oh2_objc_register_instance_method("GCController", "playerIndex",                     (void *)&stub_kern_success);
-    oh2_objc_register_instance_method("GCController", "setPlayerIndex:",                 (void *)&stub_ret_nil);
-    oh2_objc_register_instance_method("GCController", "setControllerPausedHandler:",     (void *)&stub_ret_nil);
+    /* GameController (GCController / NSNotificationCenter) is implemented for real
+     * by src/platform/gamepad_bridge.cpp — no inert stubs here. */
 
     /* EAGLContext / CAEAGLLayer */
     oh2_objc_register_class_method("EAGLContext",    "currentContext",                   (void *)&stub_ret_nil);
@@ -331,11 +317,7 @@ extern "C" void oh2_m2_register_framework_stubs(void) {
     oh2_objc_register_instance_method("EAGLContext", "API",                              (void *)&stub_kern_success);
     oh2_objc_register_instance_method("EAGLContext", "sharegroup",                       (void *)&stub_ret_nil);
 
-    /* NSNotificationCenter & CMMotionManager */
-    oh2_objc_register_instance_method("NSNotificationCenter", "addObserver:selector:name:object:", (void *)&stub_ret_nil);
-    oh2_objc_register_instance_method("NSNotificationCenter", "addObserverForName:object:queue:usingBlock:", (void *)&stub_ret_nil);
-    oh2_objc_register_instance_method("NSNotificationCenter", "removeObserver:", (void *)&stub_ret_nil);
-    oh2_objc_register_instance_method("NSNotificationCenter", "removeObserver:name:object:", (void *)&stub_ret_nil);
+    /* NSNotificationCenter is implemented by src/platform/gamepad_bridge.cpp */
     oh2_objc_register_instance_method("CMMotionManager", "isDeviceMotionAvailable",        (void *)&stub_ret_no);
     oh2_objc_register_instance_method("CMMotionManager", "isDeviceMotionActive",           (void *)&stub_ret_no);
     oh2_objc_register_instance_method("CMMotionManager", "setDeviceMotionUpdateInterval:", (void *)&stub_ret_nil);
