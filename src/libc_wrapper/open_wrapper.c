@@ -218,7 +218,8 @@ void oh2_pak_telemetry_track_fd_open(int fd, const char *resolved_path) {
     if (sz > 0) {
         g_pak_telemetry.fstat_size = sz;
         if (!g_pak_ro_mmap) {
-            void *mp = mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            void *mp = oh2_darwin_mmap_file_isolated(NULL, (size_t)sz,
+                                                     PROT_READ, MAP_PRIVATE, fd, 0);
             if (mp != MAP_FAILED) {
                 g_pak_ro_mmap = mp;
                 g_pak_ro_mmap_size = (size_t)sz;
@@ -297,6 +298,20 @@ static TrackedPakFd *find_tracked_fd_locked(int fd) {
 
 static uintptr_t g_res_lo = 0, g_res_hi = 0;
 
+/* Dedicated VA window for read-only file (PAK) mappings.
+ *
+ * Fact chain (tombstone_14 / tombstone_15 / crash log 16:43):
+ *   PC 0x1004a2034 (str xzr, [x9]) reads x9 from [x19,#0x940]. Both tombstones
+ *   report "memory near x9 (.../oh2-ios.pak)" with random compressed PAK bytes,
+ *   i.e. the PhysX array pointer refers to a freed small heap block whose VA
+ *   was later reused by an r-- PAK file mapping. Writing to it => SEGV_ACCERR.
+ *
+ * Keeping file mappings out of the anonymous/scudo heap band prevents this VA
+ * reuse. 0x4000000000-0x5000000000 is 64 GiB of virtual space, far below the
+ * 0x6d00000000-0x7000000000 heap band and well inside arm64 user VA. */
+#define OH2_FILE_MAP_LO 0x4000000000ULL
+#define OH2_FILE_MAP_HI 0x5000000000ULL
+
 static void oh2_release_webview_reservation(void) {
     static int done = 0;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
@@ -321,26 +336,15 @@ static void oh2_release_webview_reservation(void) {
     }
     fclose(f);
 
-    /* Tombstone_14 exposed a second stale PhysX pointer (0x6e0fbe6d4f,
-     * non-16-byte-aligned) hitting an unmapped hole in the 0x6e00000000-
-     * 0x6f00000000 heap band. Pre-fill >=16MiB unmapped gaps there with RW
-     * anonymous pages (demand-zero, no physical memory until touched) so a
-     * stale pointer cannot hit an unmapped hole. MAP_FIXED_NOREPLACE skips
-     * every already-mapped region, never changing existing VMA protections. */
-    const uintptr_t lo = 0x6e00000000ULL;
-    const uintptr_t hi = 0x6f00000000ULL;
-    const size_t chunk = 0x1000000ULL; /* 16 MiB */
-    unsigned filled = 0;
-    for (uintptr_t a = lo; a < hi; a += chunk) {
-        void *p = mmap((void *)a, chunk, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (p != MAP_FAILED) ++filled;
-    }
-    if (filled) {
-        __android_log_print(ANDROID_LOG_INFO, "OH2_INIT",
-                            "filled %u unmapped 16MiB chunks in %p-%p (demand-zero RW)",
-                            filled, (void *)lo, (void *)hi);
-    }
+    /* Tombstone_14/15 proved the stale PhysX array pointer lands on an r--
+     * oh2-ios.pak file mapping that reused the VA of a freed small heap block.
+     * Fix at the source: isolate all new file mappings into a dedicated VA
+     * window (oh2_darwin_mmap_file_isolated) so PAK mappings can never take
+     * over addresses from the anonymous/scudo heap band. */
+    __android_log_print(ANDROID_LOG_INFO, "OH2_INIT",
+                        "file-mapping isolation window %p-%p enabled",
+                        (void *)(uintptr_t)OH2_FILE_MAP_LO,
+                        (void *)(uintptr_t)OH2_FILE_MAP_HI);
 }
 
 /* ---------- Automatic crash fact logger (always on, async-signal-safe) ----------
@@ -376,6 +380,25 @@ static void cbuf_dec(char *b, size_t *off, size_t cap, uint64_t v) {
         b[(*off)++] = tmp[--n];
     }
     b[*off] = '\0';
+}
+
+/* Async-signal-safe hex parse for "/proc/self/maps" line "start-end perms ...". */
+static int cbuf_parse_vma(const char *s, uint64_t *a, uint64_t *b) {
+    uint64_t x = 0;
+    int n = 0, seen_dash = 0;
+    while (*s) {
+        int d = -1;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+        if (d >= 0) { x = (x << 4) | (uint64_t)d; ++n; ++s; continue; }
+        if (*s == '-' && !seen_dash && n > 0) {
+            *a = x; x = 0; n = 0; seen_dash = 1; ++s; continue;
+        }
+        if (seen_dash && *s == ' ' && n > 0) { *b = x; return 1; }
+        return 0;
+    }
+    return 0;
 }
 
 static void oh2_crash_handler(int sig, siginfo_t *info, void *uctx) {
@@ -426,6 +449,40 @@ static void oh2_crash_handler(int sig, siginfo_t *info, void *uctx) {
         cbuf_str(buf, &off, sizeof(buf), " hit=");
         cbuf_dec(buf, &off, sizeof(buf), (fault >= g_res_lo && fault <= g_res_hi) ? 1 : 0);
         cbuf_str(buf, &off, sizeof(buf), "\n");
+
+        /* Record the exact VMA containing the fault: an r-- oh2-ios.pak mapping
+         * here proves a stale PhysX pointer hit a reused file-mapping address. */
+        int mfd = open("/proc/self/maps", O_RDONLY);
+        if (mfd >= 0) {
+            char mline[512];
+            size_t ml = 0;
+            char mchunk[4096];
+            ssize_t nr;
+            int found = 0;
+            while (!found && (nr = read(mfd, mchunk, sizeof(mchunk))) > 0) {
+                for (ssize_t k = 0; k < nr; ++k) {
+                    char c = mchunk[k];
+                    if (c == '\n') {
+                        mline[ml] = '\0';
+                        ml = 0;
+                        uint64_t a = 0, b = 0;
+                        if (cbuf_parse_vma(mline, &a, &b) &&
+                            (uint64_t)fault >= a && (uint64_t)fault < b) {
+                            cbuf_str(buf, &off, sizeof(buf), "vma=");
+                            cbuf_str(buf, &off, sizeof(buf), mline);
+                            cbuf_str(buf, &off, sizeof(buf), "\n");
+                            found = 1;
+                            break;
+                        }
+                    } else if (ml + 1 < sizeof(mline)) {
+                        mline[ml++] = c;
+                    } else {
+                        ml = 0;
+                    }
+                }
+            }
+            close(mfd);
+        }
 
         /* Lock-free scan of the allocation ring: which tracked block owns/nearest fault? */
         unsigned shown = 0;
@@ -944,6 +1001,40 @@ static void *alloc_aligned_anon(size_t len, int prot, int linux_flags) {
     return (void *)aligned_addr;
 }
 
+void *oh2_darwin_mmap_file_isolated(void *addr, size_t len, int prot,
+                                    int linux_flags, int fd, off_t offset) {
+    /* Respect caller-specified fixed addresses. */
+    if (addr != NULL || (linux_flags & MAP_FIXED) || (linux_flags & MAP_FIXED_NOREPLACE)) {
+        return mmap(addr, len, prot, linux_flags, fd, offset);
+    }
+    size_t span = (len > 0) ? ((len + 0xfffULL) & ~0xfffULL) : 4096ULL;
+    size_t step = (span + 0xffffULL) & ~0xffffULL; /* 64 KiB granularity */
+    if (step < 0x10000ULL) step = 0x10000ULL;
+
+    static uintptr_t cursor = OH2_FILE_MAP_LO;
+    int last_errno = 0;
+    for (int attempt = 0; attempt < 8192; ++attempt) {
+        uintptr_t cand = __atomic_fetch_add(&cursor, step, __ATOMIC_RELAXED);
+        if (cand < OH2_FILE_MAP_LO || cand + span > OH2_FILE_MAP_HI) break;
+        void *p = mmap((void *)cand, len, prot,
+                       linux_flags | MAP_FIXED_NOREPLACE, fd, offset);
+        if (p != MAP_FAILED) {
+            if (span >= 0x10000000ULL) {
+                __android_log_print(ANDROID_LOG_INFO, "OH2_MAP",
+                                    "isolated big file map len=0x%zx -> %p", len, p);
+            }
+            return p;
+        }
+        last_errno = errno;
+        if (last_errno != EEXIST) break;
+    }
+    void *fallback = mmap(NULL, len, prot, linux_flags, fd, offset);
+    __android_log_print(ANDROID_LOG_INFO, "OH2_MAP",
+                        "fallback file map len=0x%zx addr=%p errno=%d -> %p",
+                        len, addr, last_errno, fallback);
+    return fallback;
+}
+
 void *oh2_darwin_mmap(void *addr, size_t len, int prot, int darwin_flags, int fd, off_t offset) {
     int linux_flags = 0;
     if (darwin_flags & 0x0001) linux_flags |= MAP_SHARED;
@@ -972,7 +1063,7 @@ void *oh2_darwin_mmap(void *addr, size_t len, int prot, int darwin_flags, int fd
     }
 
     if (!(linux_flags & (MAP_SHARED | MAP_PRIVATE))) linux_flags |= MAP_PRIVATE;
-    void *p = mmap(addr, len, prot, linux_flags, fd, offset);
+    void *p = oh2_darwin_mmap_file_isolated(addr, len, prot, linux_flags, fd, offset);
     if (p == MAP_FAILED) {
         oh2_sync_darwin_errno();
         return p;

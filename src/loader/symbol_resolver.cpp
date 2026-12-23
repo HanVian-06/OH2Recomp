@@ -1115,7 +1115,7 @@ static void *darwin_mmap(void *addr, size_t len, int prot, int darwin_flags, int
         return p;
     }
     if (!(linux_flags & (MAP_SHARED | MAP_PRIVATE))) linux_flags |= MAP_PRIVATE;
-    p = mmap(addr, len, prot, linux_flags, fd, offset);
+    p = oh2_darwin_mmap_file_isolated(addr, len, prot, linux_flags, fd, offset);
     if (p != MAP_FAILED && len >= 0x1000ULL) {
         oh2_vmem_log("DMMAP_FD", p, len);
     }
