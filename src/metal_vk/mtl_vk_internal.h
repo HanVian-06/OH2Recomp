@@ -2,6 +2,7 @@
 #define OH2_METAL_VK_INTERNAL_H
 
 #include "mtl_vk.h"
+#include "mtl_vk_diag.h"
 #include "spirv_cache.h"
 #include "vk_foundation/vk_context.h"
 #include "vk_foundation/staging_ring.h"

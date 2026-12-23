@@ -3,6 +3,8 @@ param(
     [switch]$SkipBuild,
     [switch]$BuildOnly,
     [switch]$Release,
+    [switch]$Diag,
+    [switch]$Zh,
     [string]$BuildType = "RelWithDebInfo",
     [string]$Test = "",
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -31,12 +33,30 @@ if ($Release -and $BuildType -eq "RelWithDebInfo") {
     $BuildType = "Release"
 }
 $BuildDir      = Join-Path $RepoRoot "build\m5"
+# Diagnostic tracing is ON by default in debug/RelWithDebInfo builds and OFF in
+# Release builds; -Diag explicitly enables it (with a separate output APK so the
+# shipping Release APK is never overwritten).
+if ($Diag) {
+    $EnableDiag = "ON"
+} elseif ($Release) {
+    $EnableDiag = "OFF"
+} else {
+    $EnableDiag = "ON"
+}
 if ($Release) {
     $CmakeBuildDir = Join-Path $BuildDir "cmake_release"
-    $FinalApk      = Join-Path $BuildDir "oh2_android-release.apk"
+    $ApkName       = "oh2_android-release.apk"
+    if ($Diag) {
+        $CmakeBuildDir = Join-Path $BuildDir "cmake_release_diag"
+        $ApkName       = "oh2_android-diag.apk"
+    }
+    if ($Zh) { $ApkName = $ApkName.Replace("oh2_android-", "oh2_android-zh-") }
+    $FinalApk = Join-Path $BuildDir $ApkName
 } else {
     $CmakeBuildDir = Join-Path $BuildDir "cmake"
-    $FinalApk      = Join-Path $BuildDir "oh2_android-debug.apk"
+    $ApkName       = "oh2_android-debug.apk"
+    if ($Zh) { $ApkName = "oh2_android-zh-debug.apk" }
+    $FinalApk = Join-Path $BuildDir $ApkName
 }
 $AppSrcDir     = Join-Path $RepoRoot "android\app"
 $LogcatPath    = Join-Path $BuildDir "m5_logcat.txt"
@@ -74,7 +94,7 @@ if ($NeedBuild) {
     $NinjaExe  = Join-Path $env:ANDROID_HOME "cmake\3.22.1\bin\ninja.exe"
     $Toolchain = Join-Path $env:ANDROID_NDK_HOME "build\cmake\android.toolchain.cmake"
 
-    Write-Host "[M5 Build] Configuring CMake (arm64-v8a, android-29, c++_static)..."
+    Write-Host "[M5 Build] Configuring CMake (arm64-v8a, android-29, c++_static, OH2_ENABLE_DIAG=$EnableDiag)..."
     & $CmakeExe `
         -S $AppSrcDir `
         -B $CmakeBuildDir `
@@ -84,7 +104,8 @@ if ($NeedBuild) {
         -DANDROID_ABI=arm64-v8a `
         -DANDROID_PLATFORM=android-29 `
         -DANDROID_STL=c++_static `
-        "-DCMAKE_BUILD_TYPE=$BuildType"
+        "-DCMAKE_BUILD_TYPE=$BuildType" `
+        "-DOH2_ENABLE_DIAG=$EnableDiag"
     if ($LASTEXITCODE -ne 0) { Fail-Gate "CMake configure failed" }
 
     Write-Host "[M5 Build] Building liboh2_android.so..."
@@ -128,7 +149,16 @@ if ($NeedBuild) {
     $JavaFiles = Get-ChildItem -Path $JavaSrcDir -Recurse -Filter "*.java" | ForEach-Object { $_.FullName }
     if ($JavaFiles.Count -eq 0) { Fail-Gate "No Java sources found in $JavaSrcDir" }
 
-    Write-Host "[M5 Build] Compiling $($JavaFiles.Count) Java Launcher sources..."
+    # Generate the build-time localization table (-Zh embeds Chinese UI strings).
+    $GenL10n   = Join-Path $RepoRoot "scripts\m5\gen_l10n.py"
+    $GenJavaDir = Join-Path $BuildDir "java_gen\com\oceanhorn2\port"
+    $L10nArgs  = @($GenL10n, "--out", (Join-Path $GenJavaDir "L10nTable.java"))
+    if ($Zh) { $L10nArgs += "--zh" }
+    python @L10nArgs
+    if ($LASTEXITCODE -ne 0) { Fail-Gate "gen_l10n.py failed" }
+    $JavaFiles += (Join-Path $GenJavaDir "L10nTable.java")
+
+    Write-Host "[M5 Build] Compiling $($JavaFiles.Count) Java Launcher sources (Zh=$Zh)..."
     & javac -encoding UTF-8 --release 11 -cp $PlatformJar -d $ClassesDir @JavaFiles
     if ($LASTEXITCODE -ne 0) { Fail-Gate "javac failed" }
 

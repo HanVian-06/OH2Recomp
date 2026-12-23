@@ -1006,6 +1006,12 @@ VkRenderPass get_or_create_render_pass(const VkFormat *color_fmts, uint32_t colo
     rpci.dependencyCount = 2;
     rpci.pDependencies = deps;
 
+    OH2_DIAG_RP("colors=%u fmt0=%d load0=%llu depth=%d dload=%llu ext_deps=%u",
+                color_count, color_count ? static_cast<int>(color_fmts[0]) : -1,
+                color_count ? (unsigned long long)color_loads[0] : 0ULL,
+                has_depth ? static_cast<int>(depth_fmt) : -1,
+                (unsigned long long)depth_load, rpci.dependencyCount);
+
     VkRenderPass rp = VK_NULL_HANDLE;
     if (vkCreateRenderPass(st.vk_ctx.device(), &rpci, nullptr, &rp) != VK_SUCCESS) {
         MTLVK_LOGE("vkCreateRenderPass failed");

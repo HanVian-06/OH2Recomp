@@ -1,5 +1,7 @@
 package com.oceanhorn2.port;
 
+import static com.oceanhorn2.port.UiStrings.t;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
@@ -166,7 +168,7 @@ public final class LauncherActivity extends Activity {
         titleBox.addView(titleTv);
 
         TextView subtitleTv = new TextView(this);
-        subtitleTv.setText("KNIGHTS OF THE LOST REALM  •  ANDROID VULKAN");
+        subtitleTv.setText(t("KNIGHTS OF THE LOST REALM  •  ANDROID VULKAN"));
         subtitleTv.setTextColor(ArcadianViews.COLOR_TEXT_MUTED);
         subtitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         subtitleTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
@@ -175,7 +177,7 @@ public final class LauncherActivity extends Activity {
         titleBox.addView(subtitleTv);
 
         deviceInfoView = new TextView(this);
-        deviceInfoView.setText("Detecting Vulkan GPU...");
+        deviceInfoView.setText(t("Detecting Vulkan GPU..."));
         deviceInfoView.setTextColor(ArcadianViews.COLOR_GOLD_PRIMARY);
         deviceInfoView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         LinearLayout.LayoutParams devLp = new LinearLayout.LayoutParams(
@@ -200,7 +202,7 @@ public final class LauncherActivity extends Activity {
         checkCard.setLayoutParams(cardLp);
 
         TextView checkHeader = new TextView(this);
-        checkHeader.setText("INSTALLATION STATUS");
+        checkHeader.setText(t("INSTALLATION STATUS"));
         checkHeader.setTextColor(ArcadianViews.COLOR_GOLD_PRIMARY);
         checkHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         checkHeader.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
@@ -209,19 +211,19 @@ public final class LauncherActivity extends Activity {
 
         badgeOh2 = new ArcadianViews.StatusBadgeView(this);
         subOh2 = new TextView(this);
-        checkCard.addView(buildChecklistRow("ARM64 Game Binary (OH2)", badgeOh2, subOh2));
+        checkCard.addView(buildChecklistRow(t("ARM64 Game Binary (OH2)"), badgeOh2, subOh2));
 
         checkCard.addView(buildDivider());
 
         badgePak = new ArcadianViews.StatusBadgeView(this);
         subPak = new TextView(this);
-        checkCard.addView(buildChecklistRow("Game Assets (oh2-ios.pak)", badgePak, subPak));
+        checkCard.addView(buildChecklistRow(t("Game Assets (oh2-ios.pak)"), badgePak, subPak));
 
         checkCard.addView(buildDivider());
 
         badgeSpirv = new ArcadianViews.StatusBadgeView(this);
         subSpirv = new TextView(this);
-        checkCard.addView(buildChecklistRow("Vulkan SPIR-V Shaders", badgeSpirv, subSpirv));
+        checkCard.addView(buildChecklistRow(t("Vulkan SPIR-V Shaders"), badgeSpirv, subSpirv));
 
         leftCol.addView(checkCard);
         mainCols.addView(leftCol);
@@ -237,7 +239,7 @@ public final class LauncherActivity extends Activity {
         rightCol.setLayoutParams(rightLp);
 
         TextView actionTitle = new TextView(this);
-        actionTitle.setText("LAUNCH CONTROL");
+        actionTitle.setText(t("LAUNCH CONTROL"));
         actionTitle.setTextColor(ArcadianViews.COLOR_GOLD_PRIMARY);
         actionTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         actionTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
@@ -257,12 +259,12 @@ public final class LauncherActivity extends Activity {
         rightCol.addView(statusBanner);
 
         // PLAY button
-        btnPlay = buildStyledButton("PLAY OCEANHORN 2", 16f, true);
+        btnPlay = buildStyledButton(t("PLAY OCEANHORN 2"), 16f, true);
         btnPlay.setOnClickListener(v -> launchGame());
         rightCol.addView(btnPlay);
 
         // IMPORT .IPA button
-        btnImport = buildStyledButton("IMPORT .IPA", 14f, false);
+        btnImport = buildStyledButton(t("IMPORT .IPA"), 14f, false);
         LinearLayout.LayoutParams impLp = (LinearLayout.LayoutParams) btnImport.getLayoutParams();
         impLp.topMargin = ArcadianViews.dp(this, 10);
         btnImport.setLayoutParams(impLp);
@@ -278,22 +280,22 @@ public final class LauncherActivity extends Activity {
         uLp.topMargin = ArcadianViews.dp(this, 12);
         utilRow.setLayoutParams(uLp);
 
-        btnRebuildShaders = buildSmallUtilityButton("SHADERS");
+        btnRebuildShaders = buildSmallUtilityButton(t("SHADERS"));
         btnRebuildShaders.setOnClickListener(v -> startShaderRebuild());
         utilRow.addView(btnRebuildShaders);
 
-        btnClearData = buildSmallUtilityButton("CLEAR DATA");
+        btnClearData = buildSmallUtilityButton(t("CLEAR DATA"));
         btnClearData.setOnClickListener(v -> confirmClearData());
         utilRow.addView(btnClearData);
 
-        TextView btnAbout = buildSmallUtilityButton("ABOUT");
+        TextView btnAbout = buildSmallUtilityButton(t("ABOUT"));
         btnAbout.setOnClickListener(v -> showAboutDialog());
         utilRow.addView(btnAbout);
 
         rightCol.addView(utilRow);
 
         TextView footerNote = new TextView(this);
-        footerNote.setText("Open-Source MIT  •  User-supplied decrypted .IPA required");
+        footerNote.setText(t("Open-Source MIT  •  User-supplied decrypted .IPA required"));
         footerNote.setTextColor(0x88A5BCCE);
         footerNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         footerNote.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -417,7 +419,7 @@ public final class LauncherActivity extends Activity {
         card.setPadding(p, ArcadianViews.dp(this, 20), p, ArcadianViews.dp(this, 18));
 
         progressStepTag = new TextView(this);
-        progressStepTag.setText("STEP 1 OF 3");
+        progressStepTag.setText(t("STEP 1 OF 3"));
         progressStepTag.setTextColor(ArcadianViews.COLOR_GOLD_PRIMARY);
         progressStepTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         progressStepTag.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
@@ -425,7 +427,7 @@ public final class LauncherActivity extends Activity {
         card.addView(progressStepTag);
 
         progressTitle = new TextView(this);
-        progressTitle.setText("Preparing Oceanhorn 2...");
+        progressTitle.setText(t("Preparing Oceanhorn 2..."));
         progressTitle.setTextColor(ArcadianViews.COLOR_TEXT_PRIMARY);
         progressTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
         progressTitle.setTypeface(Typeface.SERIF, Typeface.BOLD);
@@ -436,7 +438,7 @@ public final class LauncherActivity extends Activity {
         card.addView(progressTitle);
 
         progressDetail = new TextView(this);
-        progressDetail.setText("Starting...");
+        progressDetail.setText(t("Starting..."));
         progressDetail.setTextColor(ArcadianViews.COLOR_TEXT_MUTED);
         progressDetail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         LinearLayout.LayoutParams pdLp = new LinearLayout.LayoutParams(
@@ -463,7 +465,7 @@ public final class LauncherActivity extends Activity {
         progressPct.setLayoutParams(ppLp);
         card.addView(progressPct);
 
-        btnCancelImport = buildSmallUtilityButton("CANCEL");
+        btnCancelImport = buildSmallUtilityButton(t("CANCEL"));
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
                 ArcadianViews.dp(this, 120), LinearLayout.LayoutParams.WRAP_CONTENT);
         cLp.topMargin = ArcadianViews.dp(this, 14);
@@ -471,7 +473,7 @@ public final class LauncherActivity extends Activity {
         btnCancelImport.setOnClickListener(v -> {
             importCancelled.set(true);
             btnCancelImport.setEnabled(false);
-            btnCancelImport.setText("CANCELLING...");
+            btnCancelImport.setText(t("CANCELLING..."));
         });
         card.addView(btnCancelImport);
 
@@ -487,7 +489,7 @@ public final class LauncherActivity extends Activity {
             try {
                 info = NativeBridge.nativeGetVulkanDeviceInfo();
             } catch (Throwable t) {
-                info = "Vulkan 1.1+ Runtime";
+                info = t("Vulkan 1.1+ Runtime");
             }
             final String finalInfo = info;
             uiHandler.post(() -> deviceInfoView.setText(finalInfo));
@@ -517,46 +519,46 @@ public final class LauncherActivity extends Activity {
             if (st == 0) {
                 oh2Ok = true;
                 badgeOh2.setStatusState(ArcadianViews.StatusBadgeView.STATE_OK);
-                subOh2.setText(String.format(Locale.US, "Verified decrypted ARM64  •  %.1f MB",
+                subOh2.setText(String.format(Locale.US, t("Verified decrypted ARM64  •  %.1f MB"),
                         oh2File.length() / (1024.0 * 1024.0)));
             } else if (st == 1) {
                 badgeOh2.setStatusState(ArcadianViews.StatusBadgeView.STATE_ERR);
-                subOh2.setText("Encrypted FairPlay binary (cryptid != 0)");
+                subOh2.setText(t("Encrypted FairPlay binary (cryptid != 0)"));
             } else {
                 badgeOh2.setStatusState(ArcadianViews.StatusBadgeView.STATE_ERR);
-                subOh2.setText("Invalid Mach-O file");
+                subOh2.setText(t("Invalid Mach-O file"));
             }
         } else if (hasBundledAssetMachO()) {
             oh2Ok = true;
             badgeOh2.setStatusState(ArcadianViews.StatusBadgeView.STATE_OK);
-            subOh2.setText("Dev build: bundled inside APK assets");
+            subOh2.setText(t("Dev build: bundled inside APK assets"));
         } else {
             badgeOh2.setStatusState(ArcadianViews.StatusBadgeView.STATE_WARN);
-            subOh2.setText("Not imported yet  •  Select a decrypted .IPA");
+            subOh2.setText(t("Not imported yet  •  Select a decrypted .IPA"));
         }
 
         boolean pakOk = pakFile.isFile() && pakFile.length() > 100L * 1024L * 1024L;
         if (pakOk) {
             badgePak.setStatusState(ArcadianViews.StatusBadgeView.STATE_OK);
-            subPak.setText(String.format(Locale.US, "Ready  •  %.2f GB",
+            subPak.setText(String.format(Locale.US, t("Ready  •  %.2f GB"),
                     pakFile.length() / (1024.0 * 1024.0 * 1024.0)));
         } else {
             badgePak.setStatusState(ArcadianViews.StatusBadgeView.STATE_WARN);
-            subPak.setText("Missing oh2-ios.pak archive");
+            subPak.setText(t("Missing oh2-ios.pak archive"));
         }
 
         int shaderCount = spvFile.isFile() ? NativeBridge.nativeVerifySpirvCache(spvFile.getAbsolutePath()) : 0;
         boolean spvOk = shaderCount > 0;
         if (spvOk) {
             badgeSpirv.setStatusState(ArcadianViews.StatusBadgeView.STATE_OK);
-            subSpirv.setText(String.format(Locale.US, "%d Vulkan 1.1 shaders cached  •  %.1f MB",
+            subSpirv.setText(String.format(Locale.US, t("%d Vulkan 1.1 shaders cached  •  %.1f MB"),
                     shaderCount, spvFile.length() / (1024.0 * 1024.0)));
         } else if (pakOk) {
             badgeSpirv.setStatusState(ArcadianViews.StatusBadgeView.STATE_WARN);
-            subSpirv.setText("Not compiled yet  •  Tap 'REBUILD SHADERS'");
+            subSpirv.setText(t("Not compiled yet  •  Tap 'REBUILD SHADERS'"));
         } else {
             badgeSpirv.setStatusState(ArcadianViews.StatusBadgeView.STATE_WARN);
-            subSpirv.setText("Compiled automatically on-device after .IPA import");
+            subSpirv.setText(t("Compiled automatically on-device after .IPA import"));
         }
 
         readyToPlay = oh2Ok && pakOk && spvOk;
@@ -576,13 +578,13 @@ public final class LauncherActivity extends Activity {
         btnClearData.setAlpha(hasAnyData ? 1.0f : 0.42f);
 
         if (readyToPlay) {
-            statusBanner.setText("All game files & Vulkan shaders are ready.");
+            statusBanner.setText(t("All game files & Vulkan shaders are ready."));
             statusBanner.setTextColor(ArcadianViews.COLOR_OK);
         } else if (oh2Ok && pakOk) {
-            statusBanner.setText("Game files found! Tap REBUILD SHADERS to compile on-device.");
+            statusBanner.setText(t("Game files found! Tap REBUILD SHADERS to compile on-device."));
             statusBanner.setTextColor(ArcadianViews.COLOR_WARN);
         } else {
-            statusBanner.setText("Import your decrypted Oceanhorn 2 .IPA to begin.");
+            statusBanner.setText(t("Import your decrypted Oceanhorn 2 .IPA to begin."));
             statusBanner.setTextColor(ArcadianViews.COLOR_TEXT_MUTED);
         }
     }
@@ -614,7 +616,7 @@ public final class LauncherActivity extends Activity {
     private void startIpaImport(Uri uri) {
         isBusy = true;
         importCancelled.set(false);
-        showProgressModal(true, "STEP 1 OF 3", "Extracting Oceanhorn 2 .IPA", "Opening archive...", 0, 100);
+        showProgressModal(true, t("STEP 1 OF 3"), t("Extracting Oceanhorn 2 .IPA"), "Opening archive...", 0, 100);
 
         IpaImporter.startIpaImport(this, uri, filesDir, importCancelled, new IpaImporter.Callback() {
             @Override
@@ -622,7 +624,7 @@ public final class LauncherActivity extends Activity {
                 uiHandler.post(() -> {
                     boolean canCancel = (step == 1);
                     showProgressModal(canCancel,
-                            String.format(Locale.US, "STEP %d OF %d", step, totalSteps),
+                            String.format(Locale.US, t("STEP %d OF %d"), step, totalSteps),
                             headline, detail, progress, max);
                 });
             }
@@ -633,7 +635,7 @@ public final class LauncherActivity extends Activity {
                     isBusy = false;
                     progressOverlay.setVisibility(View.GONE);
                     refreshStatus();
-                    Toast.makeText(LauncherActivity.this, "Ready to play! " + summary, Toast.LENGTH_LONG).show();
+                    Toast.makeText(LauncherActivity.this, t("Ready to play! ") + summary, Toast.LENGTH_LONG).show();
                 });
             }
 
@@ -644,9 +646,9 @@ public final class LauncherActivity extends Activity {
                     progressOverlay.setVisibility(View.GONE);
                     refreshStatus();
                     new AlertDialog.Builder(LauncherActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                            .setTitle("Import Failed")
+                            .setTitle(t("Import Failed"))
                             .setMessage(message)
-                            .setPositiveButton("OK", null)
+                            .setPositiveButton(t("OK"), null)
                             .show();
                 });
             }
@@ -656,12 +658,12 @@ public final class LauncherActivity extends Activity {
     private void startShaderRebuild() {
         if (isBusy) return;
         isBusy = true;
-        showProgressModal(false, "ON-DEVICE COMPILER", "Compiling Vulkan Shaders", "Starting...", 0, 100);
+        showProgressModal(false, t("ON-DEVICE COMPILER"), t("Compiling Vulkan Shaders"), t("Starting..."), 0, 100);
 
         IpaImporter.startShaderCompileOnly(filesDir, new IpaImporter.Callback() {
             @Override
             public void onStep(int step, int totalSteps, int progress, int max, String headline, String detail) {
-                uiHandler.post(() -> showProgressModal(false, "ON-DEVICE COMPILER", headline, detail, progress, max));
+                uiHandler.post(() -> showProgressModal(false, t("ON-DEVICE COMPILER"), headline, detail, progress, max));
             }
 
             @Override
@@ -670,7 +672,7 @@ public final class LauncherActivity extends Activity {
                     isBusy = false;
                     progressOverlay.setVisibility(View.GONE);
                     refreshStatus();
-                    Toast.makeText(LauncherActivity.this, "Shaders ready: " + summary, Toast.LENGTH_LONG).show();
+                    Toast.makeText(LauncherActivity.this, t("Shaders ready: ") + summary, Toast.LENGTH_LONG).show();
                 });
             }
 
@@ -681,9 +683,9 @@ public final class LauncherActivity extends Activity {
                     progressOverlay.setVisibility(View.GONE);
                     refreshStatus();
                     new AlertDialog.Builder(LauncherActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                            .setTitle("Shader Compilation Error")
+                            .setTitle(t("Shader Compilation Error"))
                             .setMessage(message)
-                            .setPositiveButton("OK", null)
+                            .setPositiveButton(t("OK"), null)
                             .show();
                 });
             }
@@ -701,17 +703,17 @@ public final class LauncherActivity extends Activity {
         btnCancelImport.setVisibility(canCancel ? View.VISIBLE : View.GONE);
         if (canCancel && !importCancelled.get()) {
             btnCancelImport.setEnabled(true);
-            btnCancelImport.setText("CANCEL");
+            btnCancelImport.setText(t("CANCEL"));
         }
     }
 
     private void confirmClearData() {
         if (isBusy) return;
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Clear Imported Game Data?")
-                .setMessage("This removes OH2, cookeddata, and spirv_cache.bin.\nYour save files in Documents/ will be preserved.")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Clear", (d, w) -> {
+                .setTitle(t("Clear Imported Game Data?"))
+                .setMessage(t("This removes OH2, cookeddata, and spirv_cache.bin.\nYour save files in Documents/ will be preserved."))
+                .setNegativeButton(t("Cancel"), null)
+                .setPositiveButton(t("Clear"), (d, w) -> {
                     deleteRecursive(new File(filesDir, IpaImporter.REL_OH2_BIN));
                     deleteRecursive(new File(filesDir, "cookeddata"));
                     deleteRecursive(new File(filesDir, "Engine"));
@@ -719,7 +721,7 @@ public final class LauncherActivity extends Activity {
                     deleteRecursive(new File(filesDir, "Info.plist"));
                     deleteRecursive(new File(filesDir, "ue4commandline.txt"));
                     refreshStatus();
-                    Toast.makeText(this, "Game data cleared.", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, t("Game data cleared."), Toast.LENGTH_SHORT).show();
                 })
                 .show();
     }
@@ -737,13 +739,13 @@ public final class LauncherActivity extends Activity {
 
     private void showAboutDialog() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Oceanhorn 2 Android Runtime")
-                .setMessage("Open-Source iOS ARM64 (Mach-O / Metal 2.0) to Android Vulkan 1.1 compatibility runtime.\n\n"
-                        + "• Zero copyrighted game assets are bundled with this app.\n"
-                        + "• Import your own legally owned, decrypted Oceanhorn 2 .IPA.\n"
-                        + "• All 4,544 AIR 2.0 shaders are compiled to Vulkan 1.1 SPIR-V 1.3 directly on-device.\n\n"
-                        + "License: MIT Open-Source")
-                .setPositiveButton("Close", null)
+                .setTitle(t("Oceanhorn 2 Android Runtime"))
+                .setMessage(t("Open-Source iOS ARM64 (Mach-O / Metal 2.0) to Android Vulkan 1.1 compatibility runtime.\n\n")
+                        + t("• Zero copyrighted game assets are bundled with this app.\n")
+                        + t("• Import your own legally owned, decrypted Oceanhorn 2 .IPA.\n")
+                        + t("• All 4,544 AIR 2.0 shaders are compiled to Vulkan 1.1 SPIR-V 1.3 directly on-device.\n\n")
+                        + t("License: MIT Open-Source"))
+                .setPositiveButton(t("Close"), null)
                 .show();
     }
 }

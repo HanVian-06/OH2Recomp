@@ -821,6 +821,13 @@ static void flush_render_state(MtlRenderEncoderImpl *re, uint64_t primitive_type
         re->stencil_ref_dirty = false;
     }
 
+    OH2_DIAG_BIND("fb=%d cf0=%d blend0=%d vp=(%.1f,%.1f,%.1f,%.1f) tex0=%d",
+                  re->fb_fetch_snap_valid ? 1 : 0,
+                  re->color_count > 0 ? static_cast<int>(re->color_formats[0]) : -1,
+                  pso->desc.color[0].blending_enabled ? 1 : 0,
+                  re->viewport.originX, re->viewport.originY, re->viewport.width, re->viewport.height,
+                  re->ps.tex_bound[0] ? 1 : 0);
+
     /* Bind only dirty vertex streams referenced by MTLVertexDescriptor */
     uint32_t vb_mask = pso->vertex_buffer_mask & re->vs.vb_dirty_mask;
     while (vb_mask != 0) {
