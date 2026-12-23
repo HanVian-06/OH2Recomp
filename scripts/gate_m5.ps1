@@ -129,7 +129,7 @@ if ($NeedBuild) {
     if ($JavaFiles.Count -eq 0) { Fail-Gate "No Java sources found in $JavaSrcDir" }
 
     Write-Host "[M5 Build] Compiling $($JavaFiles.Count) Java Launcher sources..."
-    & javac --release 11 -cp $PlatformJar -d $ClassesDir @JavaFiles
+    & javac -encoding UTF-8 --release 11 -cp $PlatformJar -d $ClassesDir @JavaFiles
     if ($LASTEXITCODE -ne 0) { Fail-Gate "javac failed" }
 
     $ClassFiles = Get-ChildItem -Path $ClassesDir -Recurse -Filter "*.class" | ForEach-Object { $_.FullName }
