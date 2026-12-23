@@ -24,6 +24,69 @@
 static char g_bundle_root[512] = "/sdcard/Android/data/com.oceanhorn2.port/files";
 static pthread_mutex_t g_pak_io_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Optional crash-diagnosis memory trace: off unless <bundle_root>/.oh2_vmem_log exists. */
+static int g_vmem_log_enabled = 0;
+static pthread_mutex_t g_vmem_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_vmem_log_count = 0;
+#define OH2_VMEM_TRACK_MAX 16384
+#define OH2_VMEM_LOG_MAX   200000
+typedef struct {
+    uintptr_t ptr;
+    size_t    len;
+    char      kind[12];
+} Oh2VmemTrack;
+static Oh2VmemTrack g_vmem_track[OH2_VMEM_TRACK_MAX];
+static uint32_t g_vmem_track_pos = 0;
+
+int oh2_vmem_log_enabled(void) {
+    return __atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED);
+}
+
+void oh2_vmem_log(const char *kind, const void *ptr, size_t len) {
+    if (!__atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED) || !ptr || !kind) return;
+    uintptr_t p = (uintptr_t)ptr;
+    pthread_mutex_lock(&g_vmem_lock);
+    if (strcmp(kind, "FREE") == 0) {
+        for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
+            Oh2VmemTrack *t = &g_vmem_track[i];
+            if (t->ptr == p && t->ptr != 0) {
+                uint32_t n = ++g_vmem_log_count;
+                if (n <= OH2_VMEM_LOG_MAX) {
+                    __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM",
+                                        "FREE ptr=%p (was %s 0x%zx) #%u", ptr, t->kind, t->len, n);
+                }
+                memset(t, 0, sizeof(*t));
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_vmem_lock);
+        return;
+    }
+    if (strcmp(kind, "VMFREE") == 0) {
+        uint32_t n = ++g_vmem_log_count;
+        if (n <= OH2_VMEM_LOG_MAX) {
+            __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM",
+                                "VMFREE ptr=%p len=0x%zx #%u", ptr, len, n);
+        }
+        for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
+            if (g_vmem_track[i].ptr == p) memset(&g_vmem_track[i], 0, sizeof(g_vmem_track[i]));
+        }
+        pthread_mutex_unlock(&g_vmem_lock);
+        return;
+    }
+    Oh2VmemTrack *slot = &g_vmem_track[g_vmem_track_pos];
+    g_vmem_track_pos = (g_vmem_track_pos + 1) % OH2_VMEM_TRACK_MAX;
+    slot->ptr = p;
+    slot->len = len;
+    snprintf(slot->kind, sizeof(slot->kind), "%s", kind);
+    uint32_t n = ++g_vmem_log_count;
+    if (n <= OH2_VMEM_LOG_MAX) {
+        __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM",
+                            "%s ptr=%p len=0x%zx #%u", kind, ptr, len, n);
+    }
+    pthread_mutex_unlock(&g_vmem_lock);
+}
+
 typedef struct {
     int      in_use;
     int      fd;
@@ -164,6 +227,37 @@ static TrackedPakFd *find_tracked_fd_locked(int fd) {
     return NULL;
 }
 
+/* Android reserves a 1GB PROT_NONE "[anon:libwebview reservation]" window at a random
+ * address. The ported iOS game dereferences a stale PhysX pointer in one fixed scene;
+ * on iOS that address lands in ordinary readable/writable heap, but on the vivo Pad 2
+ * it lands inside this PROT_NONE reservation and triggers a deterministic SIGSEGV.
+ * This process never creates a WebView, so promote only that confirmed PROT_NONE
+ * reservation to RW once at startup. mprotect only changes VMA permissions: physical
+ * pages are faulted in on demand and initialized to zero by the kernel. */
+static void oh2_release_webview_reservation(void) {
+    static int done = 0;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
+
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (!strstr(line, "[anon:libwebview reservation]")) continue;
+        unsigned long long a = 0, b = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%llx-%llx %7s", &a, &b, perms) != 3) continue;
+        if (strcmp(perms, "---p") != 0) continue;
+        if (b <= a || (b - a) < 0x10000000ULL) continue; /* >= 256 MiB only */
+        errno = 0;
+        int rc = mprotect((void *)(uintptr_t)a, (size_t)(b - a), PROT_READ | PROT_WRITE);
+        __android_log_print(ANDROID_LOG_INFO, "OH2_INIT",
+                            "released WebView PROT_NONE reservation %p-%p rc=%d errno=%d",
+                            (void *)(uintptr_t)a, (void *)(uintptr_t)b, rc, errno);
+        break;
+    }
+    fclose(f);
+}
+
 void oh2_libc_wrapper_set_bundle_root(const char *root) {
     if (root && root[0]) {
         snprintf(g_bundle_root, sizeof(g_bundle_root), "%s", root);
@@ -171,6 +265,16 @@ void oh2_libc_wrapper_set_bundle_root(const char *root) {
         while (len > 1 && g_bundle_root[len - 1] == '/') {
             g_bundle_root[--len] = '\0';
         }
+    }
+    oh2_release_webview_reservation();
+
+    char trigger[600];
+    snprintf(trigger, sizeof(trigger), "%s/.oh2_vmem_log", g_bundle_root);
+    FILE *fp = fopen(trigger, "rb");
+    if (fp) {
+        fclose(fp);
+        __atomic_store_n(&g_vmem_log_enabled, 1, __ATOMIC_RELAXED);
+        __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM", "enabled (trigger=%s)", trigger);
     }
 }
 
@@ -573,18 +677,28 @@ int oh2_darwin_utime(const char *path, const void *times) {
 }
 
 void *oh2_darwin_malloc(size_t size) {
+    const size_t req_size = size;
     /* UE4 FMallocBinned::Realloc reads up to 0xe0 (224) bytes when promoted from _malloc; clamp floor. */
     if (size < 224) {
         size = 224;
     }
+    void *p = NULL;
     if (size >= 0x4000ULL) {
         size_t align = (size >= 0x10000ULL && (size & 0x3fffULL) == 0) ? 0x10000ULL : 0x4000ULL;
-        void *p = NULL;
         if (posix_memalign(&p, align, size) == 0 && p != NULL) {
+            if (req_size >= 0x1000ULL) oh2_vmem_log("MALLOC", p, req_size);
             return p;
         }
+        p = NULL;
     }
-    return malloc(size ? size : 1);
+    p = malloc(size ? size : 1);
+    if (p && req_size >= 0x1000ULL) oh2_vmem_log("MALLOC", p, req_size);
+    return p;
+}
+
+void oh2_darwin_free(void *ptr) {
+    if (ptr) oh2_vmem_log("FREE", ptr, 0);
+    free(ptr);
 }
 
 static void *alloc_aligned_anon(size_t len, int prot, int linux_flags) {
@@ -614,11 +728,19 @@ void *oh2_darwin_mmap(void *addr, size_t len, int prot, int darwin_flags, int fd
         if (!(linux_flags & (MAP_SHARED | MAP_PRIVATE))) linux_flags |= MAP_PRIVATE;
         if (addr == NULL && !(linux_flags & MAP_FIXED)) {
             void *p = alloc_aligned_anon(len, prot, linux_flags);
-            if (p == MAP_FAILED) oh2_sync_darwin_errno();
+            if (p == MAP_FAILED) {
+                oh2_sync_darwin_errno();
+            } else if (len >= 0x1000ULL) {
+                oh2_vmem_log("MMAP", p, len);
+            }
             return p;
         }
         void *p = mmap(addr, len ? len : 4096, prot, linux_flags, -1, 0);
-        if (p == MAP_FAILED) oh2_sync_darwin_errno();
+        if (p == MAP_FAILED) {
+            oh2_sync_darwin_errno();
+        } else if (len >= 0x1000ULL) {
+            oh2_vmem_log("MMAP", p, len);
+        }
         return p;
     }
 

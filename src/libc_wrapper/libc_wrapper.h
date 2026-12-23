@@ -165,7 +165,12 @@ int   oh2_darwin_rmdir(const char *path);
 int   oh2_darwin_chmod(const char *path, uint16_t mode);
 int   oh2_darwin_utime(const char *path, const void *times);
 void *oh2_darwin_malloc(size_t size);
+void  oh2_darwin_free(void *ptr);
 void *oh2_darwin_mmap(void *addr, size_t len, int prot, int darwin_flags, int fd, off_t offset);
+
+/* Fact-driven memory visibility trace (enabled only when <bundle_root>/.oh2_vmem_log exists). */
+int  oh2_vmem_log_enabled(void);
+void oh2_vmem_log(const char *kind, const void *ptr, size_t len);
 
 /* stat_wrapper.c */
 int             oh2_darwin_stat(const char *path, DarwinStat64 *d_st);

@@ -23,8 +23,8 @@ target_include_directories(oh2_runtime_static PUBLIC
 )
 target_compile_options(oh2_runtime_static PRIVATE -Wall -Wextra -Wno-unused-parameter -pthread)
 target_link_libraries(oh2_runtime_static PUBLIC
-    oh2_libc_wrapper
     oh2_loader_static
+    oh2_libc_wrapper
     log
     dl
     m
@@ -40,8 +40,8 @@ target_include_directories(oh2_runtime PUBLIC
 target_compile_options(oh2_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter -pthread)
 target_link_options(oh2_runtime PRIVATE "-static-libstdc++" "-pthread" "-Wl,-z,max-page-size=16384")
 target_link_libraries(oh2_runtime PUBLIC
-    oh2_libc_wrapper
     oh2_loader_static
+    oh2_libc_wrapper
     log
     dl
     m

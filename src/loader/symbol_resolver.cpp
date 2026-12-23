@@ -1,4 +1,5 @@
 #include "macho_loader.h"
+#include "../libc_wrapper/libc_wrapper.h"
 
 #include <android/log.h>
 #include <ctype.h>
@@ -1082,17 +1083,38 @@ static void *darwin_mmap(void *addr, size_t len, int prot, int darwin_flags, int
     if (darwin_flags & 0x0001) linux_flags |= MAP_SHARED;
     if (darwin_flags & 0x0002) linux_flags |= MAP_PRIVATE;
     if (darwin_flags & 0x0010) linux_flags |= MAP_FIXED;
+    void *p = MAP_FAILED;
     /* Darwin MAP_ANON = 0x1000, and VM_MAKE_TAG(tag) sets upper 8 bits of fd */
     if ((darwin_flags & 0x1000) || fd < 0 || ((uint32_t)fd >> 24) != 0) {
         linux_flags |= MAP_ANONYMOUS;
         if (!(linux_flags & (MAP_SHARED | MAP_PRIVATE))) linux_flags |= MAP_PRIVATE;
         if (addr == nullptr && !(linux_flags & MAP_FIXED)) {
-            return alloc_aligned_anon_mmap(len, prot, linux_flags);
+            p = alloc_aligned_anon_mmap(len, prot, linux_flags);
+        } else {
+            p = mmap(addr, len ? len : 4096, prot, linux_flags, -1, 0);
         }
-        return mmap(addr, len ? len : 4096, prot, linux_flags, -1, 0);
+        if (p != MAP_FAILED && len >= 0x1000ULL) {
+            oh2_vmem_log("DMMAP", p, len);
+        }
+        return p;
     }
     if (!(linux_flags & (MAP_SHARED | MAP_PRIVATE))) linux_flags |= MAP_PRIVATE;
-    return mmap(addr, len, prot, linux_flags, fd, offset);
+    p = mmap(addr, len, prot, linux_flags, fd, offset);
+    if (p != MAP_FAILED && len >= 0x1000ULL) {
+        oh2_vmem_log("DMMAP_FD", p, len);
+    }
+    return p;
+}
+
+static int darwin_munmap(void *addr, size_t len) {
+    if (addr && len >= 0x1000ULL) {
+        uintptr_t p = (uintptr_t)addr;
+        /* Keep volume low: only trace the anonymous heap band where PhysX objects live. */
+        if (p >= 0x6d00000000ULL && p <= 0x7000000000ULL) {
+            oh2_vmem_log("MUNMAP", addr, len);
+        }
+    }
+    return munmap(addr, len);
 }
 
 static int darwin_posix_madvise(void *addr, size_t len, int advice) {
@@ -1129,12 +1151,16 @@ static int darwin_vm_allocate(uint32_t task, uintptr_t *addr, size_t size, int f
         : mmap((void *)(*addr), size ? size : 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return -1;
     *addr = (uintptr_t)m;
+    oh2_vmem_log("VMALLOC", m, size);
     return 0;
 }
 
 static int darwin_vm_deallocate(uint32_t task, uintptr_t addr, size_t size) {
     (void)task;
-    if (addr && size) munmap((void *)addr, size);
+    if (addr && size) {
+        oh2_vmem_log("VMFREE", (const void *)addr, size);
+        munmap((void *)addr, size);
+    }
     return 0;
 }
 
@@ -3092,7 +3118,7 @@ extern "C" void oh2_symbol_resolver_init(MachOImage *img) {
     g_symbol_table["_fputc"]       = (void *)&darwin_fputc;
     g_symbol_table["_fputs"]       = (void *)&darwin_fputs;
     g_symbol_table["_fread"]       = (void *)&fread;
-    g_symbol_table["_free"]        = (void *)&free;
+    g_symbol_table["_free"]        = (void *)&oh2_darwin_free;
     g_symbol_table["_freeaddrinfo"]= (void *)&freeaddrinfo;
     g_symbol_table["_frexpf"]      = (void *)static_cast<float(*)(float,int*)>(&frexpf);
     g_symbol_table["_fseek"]       = (void *)&fseek;
@@ -3131,7 +3157,7 @@ extern "C" void oh2_symbol_resolver_init(MachOImage *img) {
     g_symbol_table["_logf"]        = (void *)&logf;
     g_symbol_table["_longjmp"]     = (void *)&longjmp;
     g_symbol_table["_lseek"]       = (void *)&lseek;
-    g_symbol_table["_malloc"]      = (void *)&malloc;
+    g_symbol_table["_malloc"]      = (void *)&oh2_darwin_malloc;
     g_symbol_table["_malloc_size"] = (void *)&darwin_malloc_size;
     g_symbol_table["_memchr"]      = (void *)&darwin_memchr;
     g_symbol_table["_memcmp"]      = (void *)&memcmp;
@@ -3146,7 +3172,7 @@ extern "C" void oh2_symbol_resolver_init(MachOImage *img) {
     g_symbol_table["_mmap"]        = (void *)&darwin_mmap;
     g_symbol_table["_modf"]        = (void *)static_cast<double(*)(double,double*)>(&modf);
     g_symbol_table["_modff"]       = (void *)static_cast<float(*)(float,float*)>(&modff);
-    g_symbol_table["_munmap"]      = (void *)&munmap;
+    g_symbol_table["_munmap"]      = (void *)&darwin_munmap;
     g_symbol_table["_opendir"]     = (void *)&opendir;
     g_symbol_table["_pause"]       = (void *)&pause;
     g_symbol_table["_posix_madvise"]= (void *)&darwin_posix_madvise;
