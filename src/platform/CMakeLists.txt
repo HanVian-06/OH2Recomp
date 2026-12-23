@@ -3,6 +3,7 @@ project(oh2_platform LANGUAGES CXX)
 
 add_library(oh2_platform STATIC
     touch_bridge.cpp
+    gamepad_bridge.cpp
     choreographer_bridge.cpp
     audio_bridge.cpp
 )
