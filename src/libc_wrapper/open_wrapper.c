@@ -33,13 +33,15 @@ static pthread_mutex_t g_pak_io_lock = PTHREAD_MUTEX_INITIALIZER;
  * Emits to logcat tag OH2_VMEM AND appends to <bundle_root>/oh2_vmem_events.log
  * (capped at 8 MiB) so the pre-crash evidence survives logcat ring-buffer rotation. */
 static int g_vmem_log_enabled = 0;
+static int g_vmem_logcat_enabled = 0;
+static uint32_t g_recover_count = 0;
 static int g_vmem_file_fd = -1;
 static size_t g_vmem_file_bytes = 0;
 static uint32_t g_vmem_log_count = 0;
 static pthread_mutex_t g_vmem_lock = PTHREAD_MUTEX_INITIALIZER;
 #define OH2_VMEM_TRACK_MAX 32768
 #define OH2_VMEM_LOG_MAX   300000
-#define OH2_VMEM_FILE_MAX  (8ULL * 1024 * 1024)
+#define OH2_VMEM_FILE_MAX  (32ULL * 1024 * 1024)
 typedef struct {
     uintptr_t ptr;
     size_t    len;
@@ -55,19 +57,23 @@ int oh2_vmem_log_enabled(void) {
 /* Must be called with g_vmem_lock held. */
 static void vmem_emit_locked(const char *line) {
     uint32_t n = ++g_vmem_log_count;
-    if (n <= OH2_VMEM_LOG_MAX) {
+    if (__atomic_load_n(&g_vmem_logcat_enabled, __ATOMIC_RELAXED) && n <= OH2_VMEM_LOG_MAX) {
         __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM", "%s #%u", line, n);
     }
-    if (g_vmem_file_fd >= 0 && g_vmem_file_bytes < OH2_VMEM_FILE_MAX) {
-        size_t len = strlen(line);
+    if (g_vmem_file_fd >= 0) {
         char buf[320];
         int wr = snprintf(buf, sizeof(buf), "%s #%u\n", line, n);
         if (wr > 0) {
             size_t wlen = (size_t)wr < sizeof(buf) ? (size_t)wr : sizeof(buf) - 1;
+            /* Rolling window: keep the most recent events before a crash. */
+            if (g_vmem_file_bytes + wlen > OH2_VMEM_FILE_MAX) {
+                ftruncate(g_vmem_file_fd, 0);
+                lseek(g_vmem_file_fd, 0, SEEK_SET);
+                g_vmem_file_bytes = 0;
+            }
             ssize_t wrote = write(g_vmem_file_fd, buf, wlen);
             if (wrote > 0) g_vmem_file_bytes += (size_t)wrote;
         }
-        (void)len;
     }
 }
 
@@ -102,29 +108,43 @@ int oh2_vmem_lookup(const void *ptr, size_t *out_len, char *out_kind, size_t out
 }
 
 void oh2_vmem_log(const char *kind, const void *ptr, size_t len) {
-    if (!__atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED) || !ptr || !kind) return;
+    if (!ptr || !kind) return;
+    /* The allocation ring is maintained ALWAYS (low overhead, no disk I/O) so
+     * the always-on crash logger can identify the owner of a faulting pointer
+     * even when the verbose .oh2_vmem_log trace is off. */
+    int verbose = __atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED);
     uintptr_t p = (uintptr_t)ptr;
     char line[300];
     pthread_mutex_lock(&g_vmem_lock);
     if (strcmp(kind, "FREE") == 0) {
+        int tracked = 0;
         char was[64] = "";
         for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
             Oh2VmemTrack *t = &g_vmem_track[i];
             if (t->ptr == p && t->ptr != 0) {
-                snprintf(was, sizeof(was), " (was %s 0x%zx)", t->kind, t->len);
+                tracked = 1;
+                if (verbose) snprintf(was, sizeof(was), " (was %s 0x%zx)", t->kind, t->len);
                 memset(t, 0, sizeof(*t));
                 break;
             }
         }
-        snprintf(line, sizeof(line), "FREE ptr=%p%s", ptr, was);
-        vmem_emit_locked(line);
+        /* Only log frees of tracked (>=256B) allocations: untracked small
+         * objects are ~1000x more numerous and would flush the rolling window. */
+        if (verbose && tracked) {
+            snprintf(line, sizeof(line), "FREE ptr=%p%s", ptr, was);
+            vmem_emit_locked(line);
+        }
         pthread_mutex_unlock(&g_vmem_lock);
-        if ((p & 0xf) != 0) oh2_vmem_note("ALIGN_BAD FREE ptr=%p mod16=%zu", ptr, (size_t)(p & 0xf));
+        if (verbose && tracked && (p & 0xf) != 0) {
+            oh2_vmem_note("ALIGN_BAD FREE ptr=%p mod16=%zu", ptr, (size_t)(p & 0xf));
+        }
         return;
     }
     if (strcmp(kind, "VMFREE") == 0) {
-        snprintf(line, sizeof(line), "VMFREE ptr=%p len=0x%zx", ptr, len);
-        vmem_emit_locked(line);
+        if (verbose) {
+            snprintf(line, sizeof(line), "VMFREE ptr=%p len=0x%zx", ptr, len);
+            vmem_emit_locked(line);
+        }
         for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
             if (g_vmem_track[i].ptr == p) memset(&g_vmem_track[i], 0, sizeof(g_vmem_track[i]));
         }
@@ -136,10 +156,12 @@ void oh2_vmem_log(const char *kind, const void *ptr, size_t len) {
     slot->ptr = p;
     slot->len = len;
     snprintf(slot->kind, sizeof(slot->kind), "%s", kind);
-    snprintf(line, sizeof(line), "%s ptr=%p len=0x%zx", kind, ptr, len);
-    vmem_emit_locked(line);
+    if (verbose) {
+        snprintf(line, sizeof(line), "%s ptr=%p len=0x%zx", kind, ptr, len);
+        vmem_emit_locked(line);
+    }
     pthread_mutex_unlock(&g_vmem_lock);
-    if ((strcmp(kind, "MALLOC") == 0 || strcmp(kind, "VMALLOC") == 0) && (p & 0xf) != 0) {
+    if (verbose && (strcmp(kind, "MALLOC") == 0 || strcmp(kind, "VMALLOC") == 0) && (p & 0xf) != 0) {
         oh2_vmem_note("ALIGN_BAD %s ptr=%p len=0x%zx mod16=%zu", kind, ptr, len, (size_t)(p & 0xf));
     }
 }
@@ -401,16 +423,114 @@ static int cbuf_parse_vma(const char *s, uint64_t *a, uint64_t *b) {
     return 0;
 }
 
+/* Safe memory read from inside a signal handler: /proc/self/mem returns -1
+ * for unmapped/unreadable addresses instead of raising another SIGSEGV. */
+static int oh2_crash_read_mem(uintptr_t addr, uint64_t *out, int words) {
+    int fd = open("/proc/self/mem", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = pread(fd, out, (size_t)words * sizeof(uint64_t), (off_t)addr);
+    close(fd);
+    return n == (ssize_t)(words * sizeof(uint64_t));
+}
+
+/* Signal-safe VMA probe: fills perms (4 chars) and file_backed flag for addr. */
+static int oh2_probe_vma(uintptr_t addr, char *perms, int *file_backed) {
+    int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) return 0;
+    char chunk[4096], line[512];
+    size_t ml = 0;
+    ssize_t nr;
+    int found = 0;
+    perms[0] = '\0';
+    if (file_backed) *file_backed = 0;
+    while (!found && (nr = read(fd, chunk, sizeof(chunk))) > 0) {
+        for (ssize_t k = 0; k < nr; ++k) {
+            char c = chunk[k];
+            if (c == '\n') {
+                line[ml] = '\0';
+                ml = 0;
+                uint64_t a = 0, b = 0;
+                if (cbuf_parse_vma(line, &a, &b) && addr >= a && addr < b) {
+                    const char *p = line;
+                    while (*p && *p != '-') ++p;
+                    if (*p == '-') ++p;
+                    while (*p == ' ') ++p;
+                    for (int i = 0; i < 4 && p[i] && p[i] != ' '; ++i) perms[i] = p[i];
+                    perms[4] = '\0';
+                    if (file_backed) {
+                        const char *path = p;
+                        while (*path && *path != ' ') ++path;
+                        while (*path == ' ') ++path;
+                        *file_backed = (*path == '/') ? 1 : 0;
+                    }
+                    found = 1;
+                    break;
+                }
+            } else if (ml + 1 < sizeof(line)) {
+                line[ml++] = c;
+            } else {
+                ml = 0;
+            }
+        }
+    }
+    close(fd);
+    return found;
+}
+
+/* The ported iOS game stores a stale TArray data pointer in one fixed scene;
+ * every observed crash is `str xzr, [x9]` writing 8 bytes to a non-writable
+ * address (unmapped hole, PROT_NONE reservation, or r-- file map). Mapping a
+ * private demand-zero RW page over only that dead address lets the store
+ * complete without touching any live heap/page and keeps the game running.
+ * File-backed VMAs are never overwritten or made writable. */
+static int oh2_recover_unwritable_fault(uintptr_t fault, uint64_t pc,
+                                        uintptr_t *out_page, uintptr_t *out_end,
+                                        const char **out_action) {
+    if (fault < 0x100000ULL) return 0;
+    if (pc < 0x100000000ULL || pc >= 0x140000000ULL) return 0;
+
+    char perms[5] = {0};
+    int file_backed = 0;
+    int exists = oh2_probe_vma(fault, perms, &file_backed);
+    uintptr_t page = fault & ~0xfffULL;
+    uintptr_t last = (fault + 8) & ~0xfffULL;
+    if (last < page) last = page;
+    if (exists) {
+        if (perms[1] == 'w' || file_backed) return 0;
+        size_t span = (last - page) + 0x1000ULL;
+        errno = 0;
+        int rc = mprotect((void *)page, span, PROT_READ | PROT_WRITE);
+        if (rc != 0) return 0;
+        *out_page = page;
+        *out_end = page + span;
+        *out_action = "mprotect_rw";
+        return 1;
+    }
+    int mapped_any = 0;
+    for (uintptr_t a = page; a <= last; a += 0x1000ULL) {
+        void *q = mmap((void *)a, 0x1000ULL, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (q != MAP_FAILED) mapped_any = 1;
+        else if (errno != EEXIST) break;
+    }
+    if (!mapped_any) return 0;
+    *out_page = page;
+    *out_end = last + 0x1000ULL;
+    *out_action = "anon_zero_page";
+    return 1;
+}
+
 static void oh2_crash_handler(int sig, siginfo_t *info, void *uctx) {
+    uintptr_t fault = info ? (uintptr_t)info->si_addr : 0;
+    ucontext_t *uc = (ucontext_t *)uctx;
     int fd = open(g_crash_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) == 0 && st.st_size > (off_t)(512 * 1024)) {
             ftruncate(fd, 0);
         }
-        char buf[2048];
+        char buf[4096];
         size_t off = 0;
-        uintptr_t fault = info ? (uintptr_t)info->si_addr : 0;
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
 
@@ -428,7 +548,6 @@ static void oh2_crash_handler(int sig, siginfo_t *info, void *uctx) {
         cbuf_dec(buf, &off, sizeof(buf), (uint64_t)(fault & 0xf));
         cbuf_str(buf, &off, sizeof(buf), "\n");
 
-        ucontext_t *uc = (ucontext_t *)uctx;
         if (uc) {
             uint64_t *r = (uint64_t *)uc->uc_mcontext.regs;
             cbuf_str(buf, &off, sizeof(buf), "pc="); cbuf_hex(buf, &off, sizeof(buf), (uint64_t)uc->uc_mcontext.pc);
@@ -441,6 +560,22 @@ static void oh2_crash_handler(int sig, siginfo_t *info, void *uctx) {
             cbuf_str(buf, &off, sizeof(buf), " x19="); cbuf_hex(buf, &off, sizeof(buf), r[19]);
             cbuf_str(buf, &off, sizeof(buf), " x20="); cbuf_hex(buf, &off, sizeof(buf), r[20]);
             cbuf_str(buf, &off, sizeof(buf), "\n");
+
+            uint64_t words[2] = {0, 0};
+            if (oh2_crash_read_mem((uintptr_t)r[0], words, 2)) {
+                cbuf_str(buf, &off, sizeof(buf), "x0_mem=");
+                cbuf_hex(buf, &off, sizeof(buf), words[0]);
+                cbuf_str(buf, &off, sizeof(buf), ",");
+                cbuf_hex(buf, &off, sizeof(buf), words[1]);
+                cbuf_str(buf, &off, sizeof(buf), "\n");
+            }
+            if (oh2_crash_read_mem((uintptr_t)(r[19] + 0x940), words, 2)) {
+                cbuf_str(buf, &off, sizeof(buf), "x19_940=");
+                cbuf_hex(buf, &off, sizeof(buf), words[0]);
+                cbuf_str(buf, &off, sizeof(buf), ",");
+                cbuf_hex(buf, &off, sizeof(buf), words[1]);
+                cbuf_str(buf, &off, sizeof(buf), "\n");
+            }
         }
         cbuf_str(buf, &off, sizeof(buf), "reservation=");
         cbuf_hex(buf, &off, sizeof(buf), (uint64_t)g_res_lo);
@@ -484,29 +619,113 @@ static void oh2_crash_handler(int sig, siginfo_t *info, void *uctx) {
             close(mfd);
         }
 
-        /* Lock-free scan of the allocation ring: which tracked block owns/nearest fault? */
-        unsigned shown = 0;
-        for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX && shown < 4; ++i) {
-            Oh2VmemTrack *t = &g_vmem_track[i];
+        /* Lock-free scan of the always-on allocation ring: which tracked block
+         * owns fault / x0 / x9 / x19, plus the most recent allocation events. */
+        uintptr_t probes[4] = {
+            fault,
+            uc ? (uintptr_t)uc->uc_mcontext.regs[0] : 0,
+            uc ? (uintptr_t)uc->uc_mcontext.regs[9] : 0,
+            uc ? (uintptr_t)uc->uc_mcontext.regs[19] : 0
+        };
+        const char *pnames[4] = { "fault", "x0", "x9", "x19" };
+        for (int k = 0; k < 4; ++k) {
+            if (!probes[k]) continue;
+            for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
+                Oh2VmemTrack *t = &g_vmem_track[i];
+                uintptr_t p = __atomic_load_n(&t->ptr, __ATOMIC_RELAXED);
+                size_t len = __atomic_load_n(&t->len, __ATOMIC_RELAXED);
+                if (!p || !len) continue;
+                if (probes[k] >= p && probes[k] < p + len) {
+                    cbuf_str(buf, &off, sizeof(buf), "owner_");
+                    cbuf_str(buf, &off, sizeof(buf), pnames[k]);
+                    cbuf_str(buf, &off, sizeof(buf), " ptr=");
+                    cbuf_hex(buf, &off, sizeof(buf), (uint64_t)p);
+                    cbuf_str(buf, &off, sizeof(buf), " len=");
+                    cbuf_hex(buf, &off, sizeof(buf), (uint64_t)len);
+                    cbuf_str(buf, &off, sizeof(buf), " kind=");
+                    cbuf_str(buf, &off, sizeof(buf), t->kind);
+                    cbuf_str(buf, &off, sizeof(buf), "\n");
+                    break;
+                }
+                if (probes[k] == p + 1) {
+                    cbuf_str(buf, &off, sizeof(buf), "owner_plus1_");
+                    cbuf_str(buf, &off, sizeof(buf), pnames[k]);
+                    cbuf_str(buf, &off, sizeof(buf), " ptr=");
+                    cbuf_hex(buf, &off, sizeof(buf), (uint64_t)p);
+                    cbuf_str(buf, &off, sizeof(buf), " len=");
+                    cbuf_hex(buf, &off, sizeof(buf), (uint64_t)len);
+                    cbuf_str(buf, &off, sizeof(buf), " kind=");
+                    cbuf_str(buf, &off, sizeof(buf), t->kind);
+                    cbuf_str(buf, &off, sizeof(buf), "\n");
+                }
+            }
+        }
+        uint32_t rpos = __atomic_load_n(&g_vmem_track_pos, __ATOMIC_RELAXED);
+        for (int j = 1; j <= 12; ++j) {
+            uint32_t idx = (rpos + OH2_VMEM_TRACK_MAX - (uint32_t)j) % OH2_VMEM_TRACK_MAX;
+            Oh2VmemTrack *t = &g_vmem_track[idx];
             uintptr_t p = __atomic_load_n(&t->ptr, __ATOMIC_RELAXED);
             size_t len = __atomic_load_n(&t->len, __ATOMIC_RELAXED);
             if (!p || !len) continue;
-            if (fault >= p && fault < p + len) {
-                cbuf_str(buf, &off, sizeof(buf), "track_contains ptr=");
-                cbuf_hex(buf, &off, sizeof(buf), (uint64_t)p);
-                cbuf_str(buf, &off, sizeof(buf), " len=");
-                cbuf_hex(buf, &off, sizeof(buf), (uint64_t)len);
-                cbuf_str(buf, &off, sizeof(buf), " kind=");
-                cbuf_str(buf, &off, sizeof(buf), t->kind);
-                cbuf_str(buf, &off, sizeof(buf), "\n");
-                ++shown;
-            }
+            cbuf_str(buf, &off, sizeof(buf), "recent=");
+            cbuf_str(buf, &off, sizeof(buf), t->kind);
+            cbuf_str(buf, &off, sizeof(buf), " ptr=");
+            cbuf_hex(buf, &off, sizeof(buf), (uint64_t)p);
+            cbuf_str(buf, &off, sizeof(buf), " len=");
+            cbuf_hex(buf, &off, sizeof(buf), (uint64_t)len);
+            cbuf_str(buf, &off, sizeof(buf), "\n");
         }
         if (off > 0) {
             ssize_t w = write(fd, buf, off);
             (void)w;
         }
         close(fd);
+    }
+    if (sig == SIGSEGV && uc) {
+        uintptr_t rpage = 0, rend = 0;
+        const char *action = "";
+        uint64_t pc = (uint64_t)uc->uc_mcontext.pc;
+        if (oh2_recover_unwritable_fault(fault, pc, &rpage, &rend, &action)) {
+            uint32_t n = ++g_recover_count;
+            struct timespec rts;
+            clock_gettime(CLOCK_REALTIME, &rts);
+            char rbuf[512];
+            size_t roff = 0;
+            cbuf_str(rbuf, &roff, sizeof(rbuf), "=== OH2 RECOVER #");
+            cbuf_dec(rbuf, &roff, sizeof(rbuf), n);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " sec=");
+            cbuf_dec(rbuf, &roff, sizeof(rbuf), (uint64_t)rts.tv_sec);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " sig=11 fault=");
+            cbuf_hex(rbuf, &roff, sizeof(rbuf), (uint64_t)fault);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " mod16=");
+            cbuf_dec(rbuf, &roff, sizeof(rbuf), (uint64_t)(fault & 0xf));
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " pc=");
+            cbuf_hex(rbuf, &roff, sizeof(rbuf), pc);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " lr=");
+            cbuf_hex(rbuf, &roff, sizeof(rbuf), (uint64_t)uc->uc_mcontext.regs[30]);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " x0=");
+            cbuf_hex(rbuf, &roff, sizeof(rbuf), (uint64_t)uc->uc_mcontext.regs[0]);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " x9=");
+            cbuf_hex(rbuf, &roff, sizeof(rbuf), (uint64_t)uc->uc_mcontext.regs[9]);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " action=");
+            cbuf_str(rbuf, &roff, sizeof(rbuf), action);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), " page=");
+            cbuf_hex(rbuf, &roff, sizeof(rbuf), (uint64_t)rpage);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), "-");
+            cbuf_hex(rbuf, &roff, sizeof(rbuf), (uint64_t)rend);
+            cbuf_str(rbuf, &roff, sizeof(rbuf), "\n");
+            int lfd = open(g_crash_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (lfd >= 0) {
+                ssize_t w = write(lfd, rbuf, roff);
+                (void)w;
+                close(lfd);
+            }
+            __android_log_print(ANDROID_LOG_WARN, "OH2_RECOVER",
+                                "#%u fault=%p pc=%p action=%s page=%p-%p",
+                                n, (void *)fault, (void *)pc, action,
+                                (void *)rpage, (void *)rend);
+            return; /* retry the faulting store on the fresh RW page */
+        }
     }
     struct sigaction dfl;
     memset(&dfl, 0, sizeof(dfl));
@@ -545,21 +764,23 @@ void oh2_libc_wrapper_set_bundle_root(const char *root) {
     oh2_release_webview_reservation();
     oh2_install_crash_logger();
 
+    /* Always-on low-overhead memory event file: no trigger file or rebuild needed.
+     * Logcat output stays opt-in via .oh2_vmem_log to avoid flooding the ring buffer. */
+    char events_path[600];
+    snprintf(events_path, sizeof(events_path), "%s/oh2_vmem_events.log", g_bundle_root);
+    g_vmem_file_fd = open(events_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    __atomic_store_n(&g_vmem_log_enabled, g_vmem_file_fd >= 0 ? 1 : 0, __ATOMIC_RELAXED);
+
     char trigger[600];
     snprintf(trigger, sizeof(trigger), "%s/.oh2_vmem_log", g_bundle_root);
     FILE *fp = fopen(trigger, "rb");
     if (fp) {
         fclose(fp);
-        char events_path[600];
-        snprintf(events_path, sizeof(events_path), "%s/oh2_vmem_events.log", g_bundle_root);
-        g_vmem_file_fd = open(events_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (g_vmem_file_fd < 0) {
-            __android_log_print(ANDROID_LOG_WARN, "OH2_VMEM", "file open failed errno=%d", errno);
-        }
-        __atomic_store_n(&g_vmem_log_enabled, 1, __ATOMIC_RELAXED);
-        __android_log_print(ANDROID_LOG_INFO, "OH2_VMEM",
-                            "enabled (trigger=%s, file=%s fd=%d)", trigger, events_path, g_vmem_file_fd);
+        __atomic_store_n(&g_vmem_logcat_enabled, 1, __ATOMIC_RELAXED);
     }
+    __android_log_print(ANDROID_LOG_INFO, "OH2_INIT",
+                        "memory event file=%s fd=%d logcat=%d", events_path, g_vmem_file_fd,
+                        __atomic_load_n(&g_vmem_logcat_enabled, __ATOMIC_RELAXED));
 }
 
 const char *oh2_libc_wrapper_get_bundle_root(void) {

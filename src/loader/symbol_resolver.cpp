@@ -912,6 +912,25 @@ static size_t darwin_malloc_size(const void *ptr) {
     return usable;
 }
 
+static void *darwin_realloc(void *ptr, size_t size) {
+    void *p = realloc(ptr, size);
+    if (p == nullptr && ptr != nullptr && size == 0) {
+        oh2_vmem_log("FREE", ptr, 0);
+    } else if (p != nullptr) {
+        if (p != ptr && ptr != nullptr) oh2_vmem_log("FREE", ptr, 0);
+        if (size >= 0x100ULL) oh2_vmem_log("REALLOC", p, size);
+    }
+    return p;
+}
+
+static void *darwin_calloc(size_t nmemb, size_t size) {
+    size_t total = nmemb * size;
+    if (size != 0 && total / size != nmemb) total = 0;
+    void *p = calloc(nmemb, size);
+    if (p != nullptr && total >= 0x100ULL) oh2_vmem_log("CALLOC", p, total);
+    return p;
+}
+
 static double darwin_exp10(double x) {
     return pow(10.0, x);
 }
@@ -1162,9 +1181,13 @@ static int darwin_vm_allocate(uint32_t task, uintptr_t *addr, size_t size, int f
     (void)task;
     if (!addr) return -1;
     bool anywhere = ((flags & 0x1) != 0) || (*addr == 0);
+    /* Darwin VM_FLAGS_FIXED means "allocate at exactly *addr or fail"; without
+     * MAP_FIXED_NOREPLACE the kernel silently picks a different address and
+     * the caller keeps using *addr as if it owned it. */
     void *m = anywhere
         ? alloc_aligned_anon_mmap(size ? size : 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS)
-        : mmap((void *)(*addr), size ? size : 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        : mmap((void *)(*addr), size ? size : 4096, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (m == MAP_FAILED) return -1;
     *addr = (uintptr_t)m;
     oh2_vmem_log("VMALLOC", m, size);
@@ -3108,7 +3131,7 @@ extern "C" void oh2_symbol_resolver_init(MachOImage *img) {
     g_symbol_table["_bind"]        = (void *)&bind;
     g_symbol_table["_bsearch"]     = (void *)static_cast<void*(*)(const void*,const void*,size_t,size_t,int(*)(const void*,const void*))>(&bsearch);
     g_symbol_table["_bzero"]       = (void *)&darwin_bzero;
-    g_symbol_table["_calloc"]      = (void *)&calloc;
+    g_symbol_table["_calloc"]      = (void *)&darwin_calloc;
     g_symbol_table["_chmod"]       = (void *)&chmod;
     g_symbol_table["_close"]       = (void *)&close;
     g_symbol_table["_closedir"]    = (void *)&closedir;
@@ -3201,7 +3224,7 @@ extern "C" void oh2_symbol_resolver_init(MachOImage *img) {
     g_symbol_table["_rand"]        = (void *)&rand;
     g_symbol_table["_read"]        = (void *)&read;
     g_symbol_table["_readdir"]     = (void *)&readdir;
-    g_symbol_table["_realloc"]     = (void *)&realloc;
+    g_symbol_table["_realloc"]     = (void *)&darwin_realloc;
     g_symbol_table["_recv"]        = (void *)&recv;
     g_symbol_table["_recvfrom"]    = (void *)&recvfrom;
     g_symbol_table["_rename"]      = (void *)&rename;
