@@ -2486,16 +2486,10 @@ static int darwin_UIApplicationMain(int argc, char **argv, void *principalClassN
         no_url_fn(app_delegate, no_url_sel);
     }
 
-    /* Invoke OH2's FIOSPlatformMisc::LowLevelOutputDebugString (0x100aae928) -> NSLog(@"[UE4] %s") */
-    const MachOImage *img = macho_get_active_image();
-    if (img && img->base_addr) {
-        typedef void (*ue4_low_level_debug_str_fn_t)(const char16_t *);
-        ue4_low_level_debug_str_fn_t ue4_log_fn =
-            (ue4_low_level_debug_str_fn_t)((uintptr_t)img->base_addr + 0xaae928ULL);
-        static const char16_t kUe4BootMsg[] =
-            u"LogInit: Oceanhorn 2 UE4.23 Mach-O M1 Runtime Active on Android ARM64";
-        ue4_log_fn(kUe4BootMsg);
-    }
+    /* NOTE: hardcoded 0x100aae928 LowLevelOutputDebugString was tied to the
+     * original reference build; invoking it on other OH2 IPA builds jumps into
+     * the middle of an unrelated function. Emit the boot message natively. */
+    oh2_log_info("LogInit: Oceanhorn 2 UE4.23 Mach-O M1 Runtime Active on Android ARM64");
 
     oh2_log_info("UIApplicationMain M1 headless verification complete; returning 0 to LC_MAIN");
     return 0;
@@ -2548,6 +2542,25 @@ static void init_rune_locale(void) {
         __DefaultRuneLocale.__maplower[c] = (c >= 'A' && c <= 'Z') ? (c + 32) : c;
         __DefaultRuneLocale.__mapupper[c] = (c >= 'a' && c <= 'z') ? (c - 32) : c;
     }
+}
+
+/* Darwin os_proc_available_memory() -> Bionic /proc/meminfo fallback */
+static uint64_t darwin_os_proc_available_memory(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                fclose(f);
+                return kb * 1024ULL;
+            }
+        }
+        fclose(f);
+    }
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long ps = sysconf(_SC_PAGESIZE);
+    return (pages > 0 && ps > 0) ? (uint64_t)pages * (uint64_t)ps : (1ULL << 30);
 }
 
 static void init_external_objc_classes(void) {
@@ -3183,6 +3196,8 @@ extern "C" void oh2_symbol_resolver_init(MachOImage *img) {
     g_symbol_table["_strncat"]     = (void *)&strncat;
     g_symbol_table["_strncmp"]     = (void *)&strncmp;
     g_symbol_table["_strncpy"]     = (void *)&strncpy;
+    g_symbol_table["_strnlen"]     = (void *)&strnlen;
+    g_symbol_table["_os_proc_available_memory"] = (void *)&darwin_os_proc_available_memory;
     g_symbol_table["_strrchr"]     = (void *)&darwin_strrchr;
     g_symbol_table["_strstr"]      = (void *)&darwin_strstr;
     g_symbol_table["_strtod"]      = (void *)&strtod;

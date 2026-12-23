@@ -21,7 +21,7 @@
 4. The Launcher automatically:
    - Streams and extracts `OH2` and `cookeddata/` from the `.ipa` into app storage,
    - Verifies the ARM64 Mach-O header (`cryptid == 0`),
-   - Compiles all **4,544 AIR 2.0 shaders** (**4,482 unique MTLB modules**) directly on-device into a Vulkan 1.1 `SPVC v1` binary cache (`~3 seconds` across multi-threaded workers).
+   - Compiles all AIR 2.0 shaders from the supplied IPA directly on-device into a Vulkan 1.1 `SPVC v1` binary cache (`~3 seconds` across multi-threaded workers; the reference IPA has **4,544 shaders / 4,482 unique MTLB modules**, other builds vary, e.g. 4,609 or 4,734).
 5. Tap **PLAY OCEANHORN 2**!
 
 ---
@@ -46,7 +46,7 @@ flowchart TD
 ## Key Technical Highlights
 
 - **Headless Mach-O ARM64 Runtime Loader (`src/loader/`)**:
-  - Parses `MH_MAGIC_64` segments (`__TEXT`, `__DATA`, `__LINKEDIT`), applies **520,119** `LC_DYLD_INFO_ONLY` rebase/bind fixups, resolves all **805** undefined Darwin/ObjC/C++ symbols (including Darwin-to-AAPCS64 variadic trampolines), and synthesizes ARM64 DWARF `.eh_frame` unwind tables from `__unwind_info`.
+  - Parses `MH_MAGIC_64` segments (`__TEXT`, `__DATA`, `__LINKEDIT`), applies `LC_DYLD_INFO_ONLY` rebase/bind fixups (**520,119** on the reference build), resolves undefined Darwin/ObjC/C++ symbols (**805** on the reference build, including Darwin-to-AAPCS64 variadic trampolines), and synthesizes ARM64 DWARF `.eh_frame` unwind tables from `__unwind_info`.
 - **Darwin, Objective-C & Foundation Runtime (`src/runtime/`, `src/libc_wrapper/`)**:
   - Lock-free fast-cached ARM64 `objc_msgSend` / `objc_msgSendSuper2` dispatch (`objc_msgSend_arm64.S`), ARC retain/release/`dealloc` + zero-alloc `NSAutoreleasePool`, Apple Blocks (`_Block_copy`/`_Block_release`), libdispatch GCD queues/semaphores, `NSThread`/`NSRunLoop`/`NSCondition`/`NSData`/`NSString`/`UIKit` bridges, and Darwin-to-Bionic POSIX shims (`errno`, `stat64`, `dirent64`, `pthread`, `sysctl`, `mmap`/`vm_allocate`).
   - Automatic big-core CPU affinity (`Cortex-A720`) and priority tuning for UE4 `GameThread`, `RenderThread`, `RHIThread`, `TaskGraph`, and `AChoreographer`.
@@ -62,9 +62,28 @@ flowchart TD
   - `AU3DMixerEmbedded` / CoreAudio → **AAudio** low-latency stereo mixer with automatic focus/lifecycle pause & resume.
   - Crystal-locked `AChoreographer` → `CADisplayLink` hardware VSync divider supporting both **30 FPS** (60 FPS OFF) and **60 FPS** (60 FPS ON) in-game modes across 60/90/120 Hz displays, plus full multi-touch `UIEvent` / `UITouch` translation.
 
-### Reference Device Target
+### Verified Devices and IPA Builds
 
-Verified on **Samsung Galaxy A56 (`SM-A566B`)** — Exynos 1580 (`s5e8855`) / Samsung Xclipse 540 GPU (Vulkan 1.3, hardware ASTC LDR, Android `arm64-v8a`). Other chipsets (Adreno / Mali / Immortalis) are structurally supported via standard Vulkan 1.1 + ASTC LDR (`belum teruji` until community-verified).
+| Device | SoC / GPU | Vulkan | Verified IPA builds |
+|---|---|---|---|
+| Samsung Galaxy A56 (`SM-A566B`) | Exynos 1580 / Xclipse 540 | 1.3 | Reference build (4,544 shaders) |
+| Qualcomm Adreno Android phone | Snapdragon / Adreno | 1.1+ | `100.87173.221121` (4,609 shaders) |
+| vivo PA2373 (`DPD2221`) | MediaTek Dimensity / Mali-G710 MC10 | 1.1 | `100.86574.220622` (4,734 shaders), `100.87173.221121` (4,609 shaders) |
+
+All verified devices are `arm64-v8a`, Android 10+ (API 29+), with hardware ASTC LDR. Other chipsets (Immortalis, older Mali, PowerVR, etc.) are structurally supported via standard Vulkan 1.1 + ASTC LDR but remain community-verification pending. The launcher resolves symbols from the user-supplied Mach-O at runtime and does not hardcode function offsets tied to a single reference IPA.
+
+### GPU Compatibility Fixes (Tile-Based / Mali)
+
+iOS Metal assumes a coherent CPU/GPU unified memory model; Android Vulkan on ARM Mali (Dimensity) does not. The following fixes make the Metal→Vulkan shim spec-compliant across immediate-mode (Adreno, Xclipse) and tile-based (Mali) GPUs:
+
+- **Coherent `MTLBuffer` allocations**: VMA requires `VK_MEMORY_PROPERTY_HOST_COHERENT_BIT` and `impl->host_coherent` reflects the actual allocation properties. Without it, Mali allocates `HOST_VISIBLE | NON-COHERENT` memory and direct CPU writes of vertex/index/uniform data never reach the GPU.
+- **Explicit `HOST_BIT` → `TRANSFER_BIT` barriers** before staging/texture uploads and command-buffer submission, on top of `HOST_WRITE_BIT` in the initial memory barrier.
+- **Subpass external dependencies** on render passes with `LOAD_OP_LOAD` attachments, required by tile-based GPUs to order prior tile writes against the next pass's tile load.
+- **framebuffer_fetch snapshot**: restores each attachment's tracked `VkImageLayout` instead of assuming `COLOR_ATTACHMENT_OPTIMAL`, and includes `TRANSFER_BIT` in the post-snapshot barrier.
+- **A8 format mapping**: `MTLPixelFormatA8Unorm` maps to core `VK_FORMAT_R8_UNORM` with a `(0,0,0,R)` image-view swizzle instead of the non-core `VK_FORMAT_A8_UNORM_KHR` extension format rejected by Mali.
+- **Finite sampler `maxLod`** (clamped to 16.0) matching Vulkan requirements instead of Metal's `FLT_MAX` default.
+- **GPU-aware adaptive virtual drawable**: high-DPI screens are capped by a vendor-aware pixel budget (1.7M on Mali, 2.4M elsewhere), keeping 720p on 1080p phones while avoiding a blurry upscale on tall tablets.
+- **Multi-build symbol coverage**: resolves `_strnlen` and `_os_proc_available_memory` (via `/proc/meminfo`), plus `UIStoryboard` and `UNTimeIntervalNotificationTrigger` ObjC classes; removed a hardcoded `LowLevelOutputDebugString` call that was only valid for the reference IPA.
 
 ---
 

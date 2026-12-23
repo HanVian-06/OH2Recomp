@@ -469,6 +469,17 @@ bool execute_immediate_upload(void (*record_fn)(VkCommandBuffer, void *), void *
     begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &begin_info);
 
+    /* Make CPU writes to host-visible staging visible to transfer/vertex fetch stages.
+       ARM Mali drivers require an explicit HOST_BIT -> TRANSFER_BIT dependency here. */
+    VkMemoryBarrier host_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    host_mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    host_mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                            VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 1, &host_mb, 0, nullptr, 0, nullptr);
+
     record_fn(cmd, user_data);
 
     vkEndCommandBuffer(cmd);
@@ -679,7 +690,8 @@ VkCommandBuffer mtl_begin_command_buffer_internal(MtlCommandBufferImpl *cb) {
     init_mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_SHADER_WRITE_BIT |
-                            VK_ACCESS_TRANSFER_WRITE_BIT;
+                            VK_ACCESS_TRANSFER_WRITE_BIT |
+                            VK_ACCESS_HOST_WRITE_BIT;
     init_mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
                             VK_ACCESS_INDEX_READ_BIT |
                             VK_ACCESS_UNIFORM_READ_BIT |
@@ -692,7 +704,8 @@ VkCommandBuffer mtl_begin_command_buffer_internal(MtlCommandBufferImpl *cb) {
                             VK_ACCESS_TRANSFER_READ_BIT |
                             VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(slot.cmd,
-                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_HOST_BIT |
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                              VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1109,13 +1122,27 @@ bool create_per_swapchain_sync(MtlVkState &st) {
                              (sc_fmt == VK_FORMAT_B8G8R8A8_SRGB) ? 81 :
                              (sc_fmt == VK_FORMAT_R8G8B8A8_SRGB) ? 71 : 70;
 
-    /* Scale high-DPI mobile screens (>720p height) to crisp iPhone-class 720p virtual drawable
-       with exact aspect ratio, then hardware-blit linearly to physical swapchain for 2.25x GPU speedup. */
+    /* Scale high-DPI screens to a crisp virtual drawable with exact aspect ratio, then
+       hardware-blit linearly to the physical swapchain. A fixed 720p cap is right for
+       1080p phones (1.5x upscale), but on tall hi-DPI tablets (e.g. 2800x1968) it causes a
+       blurry 2.7x upscale. Raise the cap adaptively for tablets while respecting a GPU-aware
+       pixel budget so ARM Mali (Dimensity) stays smooth. */
     uint32_t virt_w = ext.width;
     uint32_t virt_h = ext.height;
     if (ext.height > 720u && ext.width > ext.height) {
-        virt_h = 720u;
-        virt_w = ((ext.width * virt_h) / ext.height + 3u) & ~3u;
+        const uint32_t vendor = st.vk_ctx.caps().vendor_id;
+        const uint64_t max_pixels = (vendor == 0x13b5u) ? 1700000ULL   /* ARM Mali */
+                                                        : 2400000ULL;  /* Qualcomm Adreno / other */
+        uint32_t target_h = 720u;
+        uint32_t adaptive_h = (ext.height * 10u) / 17u; /* ~1.7x linear upscale */
+        if (adaptive_h > target_h) target_h = adaptive_h;
+        uint64_t px = ((uint64_t)ext.width * target_h / ext.height) * target_h;
+        if (px > max_pixels) {
+            const double k = std::sqrt((double)max_pixels / (double)px);
+            target_h = (uint32_t)((double)target_h * k);
+        }
+        virt_h = (target_h + 3u) & ~3u;
+        virt_w = (((uint64_t)ext.width * virt_h) / ext.height + 3u) & ~3u;
     }
     st.virtual_render_w = virt_w;
     st.virtual_render_h = virt_h;
